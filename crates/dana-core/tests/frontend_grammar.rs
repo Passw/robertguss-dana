@@ -116,6 +116,100 @@ fn assert_parser_and_formatter(
 }
 
 #[test]
+fn fixture_width_errors_mark_the_bad_row_and_count_its_cells() -> Result<(), String> {
+    for (literal, marker, detail) in [
+        (
+            "| id | qty |\n| --- |\n| 7 | 5 |",
+            "| --- |",
+            "Expected 2 separator cells, found 1.",
+        ),
+        (
+            "| id | | --- | --- |",
+            "| --- | --- |",
+            "Expected 1 separator cell, found 2.",
+        ),
+        (
+            "| id | qty |\n| --- | --- |\n| 7 |\n| 9 | 2 |",
+            "| 7 |",
+            "In data row 1, expected 2 cells, found 1.",
+        ),
+        (
+            "| id | | --- | | 1 | | 7 |\n8 |",
+            "| 7 |",
+            "In data row 2, expected 1 cell, found 2.",
+        ),
+    ] {
+        for site in [
+            "fake_file(rows, LITERAL) assert true",
+            "fake_db(rows, LITERAL) assert true",
+            "assert table(rows) == LITERAL",
+        ] {
+            let src = format!("test \"fixture\" {{ {site} }}")
+                .replace("LITERAL", &format!("table {{ {literal} }}"));
+            let error = parse_source(src.as_bytes())
+                .err()
+                .ok_or("accepted wrong width")?;
+            let span = error.span.ok_or("missing table location")?;
+            assert_eq!(span.start, src.find(marker).ok_or("missing test marker")?);
+            assert_eq!(&src[span.start..span.end], "|");
+            assert_eq!(error.code, "E0002");
+            assert_eq!(error.detail.as_ref().map(|s| s.as_str()), Some(detail));
+            assert!(error.render(Some(&src)).contains(detail));
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn table_syntax_hints_preserve_the_diagnostic_and_give_a_parseable_repair() -> Result<(), String> {
+    let example = "table { | id | | --- | | 1 | }";
+    for (literal, expected) in [
+        ("missing", "expected 'table'"),
+        ("table { id | }", "expected '|'"),
+        ("table { | id | | 1 | }", "expected '---'"),
+        (
+            "table { | id | name | | --- | }",
+            "table separator width does not match header width",
+        ),
+        (
+            "table { | id | | --- | | 1 | 2 | }",
+            "table row width does not match header width",
+        ),
+    ] {
+        for site in [
+            "fake_db(rows, LITERAL) assert true",
+            "fake_file(rows, LITERAL) assert true",
+            "assert table(rows) == LITERAL",
+        ] {
+            let program = format!("test \"fixture\" {{ {site} }}");
+            let source = program.replace("LITERAL", literal);
+            let err = parse_source(source.as_bytes())
+                .err()
+                .ok_or("invalid table accepted")?;
+            assert_eq!(err.code, "E0002");
+            assert_eq!(err.message, expected);
+            assert!(err.span.is_some());
+            let hint = err.hint.ok_or("missing table hint")?;
+            assert!(hint.contains(example));
+            assert!(!hint.contains("rows"));
+            parse_source(program.replace("LITERAL", example).as_bytes())
+                .map_err(|d| d.render(None))?;
+        }
+    }
+    for source in [
+        "test \"fixture\" { assert table(rows) == table { | id | | --- | | ) | } }",
+        "test \"fixture\" { assert true",
+    ] {
+        let err = parse_source(source.as_bytes())
+            .err()
+            .ok_or("invalid source accepted")?;
+        assert_eq!(err.code, "E0002");
+        assert!(err.hint.is_none());
+    }
+    Ok(())
+}
+
+#[test]
 fn parser_and_formatter_match_grammar_corpus() -> Result<(), String> {
     let root = repo_root();
     let bison_path = root.join("build/grammar/parse");

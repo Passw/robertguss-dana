@@ -29,7 +29,7 @@ use crate::vm::stream::{PushFlow, VmError};
 use crate::vm::{LiveHost, LiveSinkWriter, SourceCallbacks, execute_live_program};
 use dana_core::firewall::{
     FirewallRules, extract_pg_uri_file_paths, extract_raw_uri_password, is_postgres_uri,
-    redact_uri_credentials,
+    redact_uri_credentials, strip_trailing_slashes,
 };
 use dana_core::frontend::check_bundle_with_export;
 use dana_core::host::lock::{EntryLock, SchemaLock};
@@ -63,7 +63,9 @@ pub fn run_with_config(cfg: &RunConfig) -> Result<String, String> {
 }
 
 pub fn run_with_config_opts(cfg: &RunConfig, enable_pushdown: bool) -> Result<String, String> {
-    let bundle = load_entry_workspace(&cfg.file)?;
+    let secret_rules = build_operator_secret_rules(cfg);
+    let bundle = load_entry_workspace(&cfg.file)
+        .map_err(|e| redact_operator_error_with(&e, &secret_rules))?;
     let unit = check_bundle_with_export(
         &bundle,
         &cfg.params,
@@ -71,22 +73,27 @@ pub fn run_with_config_opts(cfg: &RunConfig, enable_pushdown: bool) -> Result<St
         cfg.lock.as_ref(),
         cfg.allow_export,
     )
-    .map_err(|d| d.render())?;
+    .map_err(|d| redact_operator_diagnostic_with(&d.render(), &secret_rules))?;
 
-    let requires_export =
-        !job_outcome(&unit.program).within(&Vec::new()) || !unit.context.approvals.is_empty();
+    let upsert_conflict =
+        dana_core::frontend::policy::upsert_conflict_outcome(&unit.program, cfg.lock.as_ref());
+    let requires_export = !job_outcome(&unit.program)
+        .join(&upsert_conflict)
+        .within(&Vec::new())
+        || !unit.context.approvals.is_empty();
     let sink_withhold_stdout: Vec<bool> = unit
         .program
         .sinks
         .iter()
         .map(|s| {
-            !sink_residual_outcome(&unit.program, Some(&unit.context), s.plan).within(&Vec::new())
+            !sink_residual_outcome(&unit.program, Some(&unit.context), s.plan)
+                .join(&upsert_conflict)
+                .within(&Vec::new())
         })
         .collect();
     if requires_export && !cfg.allow_export {
         return Err("export denied: regulated job requires --allow-export".into());
     }
-    let secret_rules = build_operator_secret_rules(cfg);
     validate_supported_adapters(&unit.program, cfg).map_err(|m| {
         let clean = redact_operator_error_with(&m, &secret_rules);
         if requires_export {
@@ -114,7 +121,18 @@ pub fn run_with_config_opts(cfg: &RunConfig, enable_pushdown: bool) -> Result<St
     }
 }
 
+fn add_host_path_to_rules(rules: &mut FirewallRules<SecretBuf>, path: &std::path::Path) {
+    rules.add_raw_path(path);
+    if let Ok(canon) = std::fs::canonicalize(path) {
+        let cs = strip_trailing_slashes(&canon.to_string_lossy());
+        if cs.len() > 1 {
+            rules.add_path_str(cs);
+        }
+    }
+}
+
 fn add_secret_file_to_rules(rules: &mut FirewallRules<SecretBuf>, path: &std::path::Path) {
+    add_host_path_to_rules(rules, path);
     if let Ok((mut bytes, _)) = read_private_secret_file(path) {
         rules.add_secret_value_with(&bytes, SecretBuf::new);
         cleanse(&mut bytes);
@@ -123,15 +141,22 @@ fn add_secret_file_to_rules(rules: &mut FirewallRules<SecretBuf>, path: &std::pa
 
 fn add_db_secret_to_rules(rules: &mut FirewallRules<SecretBuf>, spec: &str) {
     let trimmed = spec.trim();
+    if trimmed.is_empty() {
+        return;
+    }
     if !is_postgres_uri(trimmed) {
+        add_host_path_to_rules(rules, std::path::Path::new(trimmed));
         return;
     }
     if let Some(raw_pw) = extract_raw_uri_password(trimmed) {
         rules.add_secret_value_with(raw_pw.as_bytes(), SecretBuf::new);
     }
-    let (pw_files, _) = extract_pg_uri_file_paths(trimmed);
+    let (pw_files, cert_files) = extract_pg_uri_file_paths(trimmed);
     for path in pw_files {
         add_secret_file_to_rules(rules, &path);
+    }
+    for path in cert_files {
+        add_host_path_to_rules(rules, &path);
     }
     if let Ok(uri) = parse_postgres_uri(trimmed)
         && let Some(pw) = &uri.password
@@ -141,19 +166,34 @@ fn add_db_secret_to_rules(rules: &mut FirewallRules<SecretBuf>, spec: &str) {
 }
 
 fn add_env_secrets_to_rules(rules: &mut FirewallRules<SecretBuf>) {
-    for (k, v) in std::env::vars() {
-        if k.starts_with("DANA_SECRET_") {
-            let mut bytes = v.into_bytes();
+    for (k, v) in std::env::vars_os() {
+        let key = k.to_string_lossy();
+        if key.starts_with("DANA_SECRET_") {
+            let mut bytes = v.to_string_lossy().into_owned().into_bytes();
             rules.add_secret_value_with(&bytes, SecretBuf::new);
             cleanse(&mut bytes);
-        } else if k.starts_with("DANA_DB_") {
-            add_db_secret_to_rules(rules, &v);
+        } else if key.starts_with("DANA_DB_") {
+            let spec = v.to_string_lossy();
+            add_db_secret_to_rules(rules, &spec);
+        } else if key == "DANA_ROOT" && !v.is_empty() {
+            add_host_path_to_rules(rules, std::path::Path::new(&v));
+        } else if key == "DANA_POLICY" && !v.is_empty() {
+            for p in std::env::split_paths(&v) {
+                if !p.as_os_str().is_empty() {
+                    add_host_path_to_rules(rules, &p);
+                }
+            }
+        } else if key == "DANA_LOCK" && !v.is_empty() {
+            add_host_path_to_rules(rules, std::path::Path::new(&v));
         }
     }
 }
 
-fn build_operator_secret_rules(cfg: &RunConfig) -> FirewallRules<SecretBuf> {
+pub(crate) fn build_operator_secret_rules(cfg: &RunConfig) -> FirewallRules<SecretBuf> {
     let mut rules = FirewallRules::default();
+    if let Some(root) = &cfg.root {
+        add_host_path_to_rules(&mut rules, root);
+    }
     for path in cfg.secret_files.values() {
         add_secret_file_to_rules(&mut rules, path);
     }
@@ -169,10 +209,11 @@ pub(crate) fn redact_operator_error_with(msg: &str, rules: &FirewallRules<Secret
     sanitize_display(&redact_uri_credentials(&text))
 }
 
-pub(crate) fn redact_operator_error(msg: &str) -> String {
-    let mut rules = FirewallRules::default();
-    add_env_secrets_to_rules(&mut rules);
-    redact_operator_error_with(msg, &rules)
+pub(crate) fn redact_operator_diagnostic_with(
+    msg: &str,
+    rules: &FirewallRules<SecretBuf>,
+) -> String {
+    rules.scrub_text(msg, true)
 }
 
 enum RunFailure {

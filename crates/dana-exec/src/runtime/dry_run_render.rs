@@ -3,8 +3,8 @@
 use crate::runtime::dry_run::DryRunUpsertDiff;
 use crate::vm::fixtures::format_bounded_payload;
 use dana_core::host::sanitize_display;
-use dana_core::ir::{Destination, Field, Payload, Sink, TagSet, Value};
-use dana_core::oracle::observer::render as observer_render;
+use dana_core::ir::{Destination, Field, Payload, Sink, TagSet, Trust, Value};
+use dana_core::oracle::observer::{render as observer_render, untrusted_handle};
 use std::fmt::Write as _;
 
 pub(super) const MAX_PREVIEW_ROWS: usize = 50;
@@ -23,6 +23,7 @@ pub(super) enum UpsertSample {
 pub(super) struct HumanUpsertDiff {
     pub(super) summary: DryRunUpsertDiff,
     pub(super) samples: Vec<UpsertSample>,
+    pub(super) before_trust: Vec<Trust>,
 }
 
 pub(super) fn render_sink_preview_bounded(
@@ -104,9 +105,16 @@ pub(super) fn render_human_sink_preview(
                         .enumerate()
                         .map(|(ci, f)| {
                             let new_cell = format_human_cell(f, &after[ci].1);
-                            let old_cell = before
+                            let old_trust = d
+                                .before_trust
                                 .get(ci)
-                                .map_or_else(|| "none".to_owned(), |p| format_human_cell(f, p));
+                                .copied()
+                                .unwrap_or(Trust::Untrusted)
+                                .max(f.label.trust);
+                            let old_cell = before.get(ci).map_or_else(
+                                || "none".to_owned(),
+                                |p| format_human_cell_with_trust(f, old_trust, p),
+                            );
                             if old_cell == new_cell {
                                 new_cell
                             } else {
@@ -176,8 +184,19 @@ pub(super) fn render_human_sink_preview(
 }
 
 fn format_human_cell(field: &Field, payload: &Payload) -> String {
+    format_human_cell_with_trust(field, field.label.trust, payload)
+}
+
+fn format_human_cell_with_trust(field: &Field, trust: Trust, payload: &Payload) -> String {
     if field.label.tags.iter().any(|t| t == "secret") {
         return "[REDACTED:secret]".to_owned();
+    }
+    if trust == Trust::Untrusted {
+        match payload {
+            Payload::Text(s) => return untrusted_handle(s.as_bytes()),
+            Payload::Bytes(b) => return untrusted_handle(b),
+            _ => {}
+        }
     }
     format_bounded_payload(payload)
 }

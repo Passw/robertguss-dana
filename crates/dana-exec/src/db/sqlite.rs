@@ -1,7 +1,10 @@
 #![forbid(unsafe_code)]
 
 use super::quote_sql_ident;
-pub use super::sqlite_lock::{verify_sqlite_table_lock, verify_sqlite_table_lock_for_upsert};
+pub use super::sqlite_lock::{
+    verify_sqlite_table_lock, verify_sqlite_table_lock_for_upsert,
+    verify_sqlite_table_lock_with_covered,
+};
 use crate::ffi::{
     SQLITE_AUTH, SqliteConn, SqliteFfiError, SqliteOpenMode, SqliteStmt, SqliteValueType,
     StepResult,
@@ -365,7 +368,10 @@ pub(crate) fn decode_sqlite_cell(
             )),
         },
         Base::Bytes => match storage {
-            SqliteValueType::Blob => Ok(Payload::Bytes(stmt.column_blob(col_idx))),
+            SqliteValueType::Blob => stmt
+                .column_blob(col_idx)
+                .map(Payload::Bytes)
+                .map_err(map_sqlite_err),
             other => Err(format!(
                 "SQLite column '{col_name}' expected BLOB for Bytes, got {other:?}"
             )),

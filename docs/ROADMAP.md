@@ -1,14 +1,80 @@
-# Six phase gates
+# Dana Roadmap
 
-Every row requires its evidence, adversarial review and explicit human approval before the next phase. All six phases are complete and merged on `main` (`0.8.0`, pre-1.0).
+Current baseline: **`0.9.1-alpha`**. The code is always the source of truth; [GUARANTEE-LEDGER.md](GUARANTEE-LEDGER.md) tracks what the proofs, runtime, and tests actually cover today versus known gaps, and [CHARTER.md](CHARTER.md) defines product boundaries.
 
-| Phase | Deliverable | Required evidence | Status |
-|---|---|---|---|
-| 0 · Archive and specification | Preserve the original tip on origin as `archive/v0.7` and annotated `v0.7-archive`. Replace implementation with charter, reference, privacy, IR, grammar and three examples. | Clean GCC and Clang `make grammar`, IELR zero conflicts, every example and Dana fence accepted, obsolete imperative forms rejected. Review and sign off before Rust or Lean work. | Complete (PR #39) |
-| 1 · Semantics | Fresh zero-crate Rust `src/ir/`, naive row oracle and compact Lean 4 core in `formal/` (aim 3–6k lines). | All four IR theorems without proof holes, assumed results or excluded core cases. Show successful witnesses per operation. Compare canonical bytes from `danacore` and Rust on curated and randomized plans including failures. | Complete (PR #40) |
-| 2 · Frontend | Fresh lexer, parser, formatter, resolver, separate type, privacy, integrity, grain and policy checks, table fixtures and offline doubles. Deliver check, format, test and embedded guide. | All examples parse, check, format idempotently and pass offline tests. Pass adversarial privacy, grain and integrity rejections and grammar parity. | Complete (PR #41) |
-| 3 · Streaming | Audit and selectively lift only leaf shims, SQLite, delimited, JSON and time code. Build run, pipelined column batches and fresh flat Parquet with real hybrid bit packing, statistics, projection, uncompressed/gzip/zstd. | Lean, oracle and VM agree. Fuzz parsers, test codec interoperability and measure peak RSS on multi-million-row CSV and Parquet at increasing sizes to demonstrate streaming. | Complete (PRs #43–#47; [FFI safety](FFI-SAFETY.md)) |
-| 4 · Databases | Audit PostgreSQL, lock verification, schema-sync, infer-schema, parameterized pushdown including multi-row windows, dry-run and explain. | Differential equality across oracle, VM, SQLite and PostgreSQL. Prove paths exercised with plans. Pass preview leak probes. | Complete (PRs #48–#51) |
-| 5 · Pilots | MCP firewall, regulated pilots and guide-only AI evaluation. The original pilots included an HTTPS adapter that Phase 0 of the 0.8.1 roadmap removes. | Real WTS-class jobs complete end to end with zero observed privacy leaks and zero external crates. Pre-register a high first-attempt threshold, publish numerator and denominator and meet it. | Complete (PRs #52–#55; [Eval 12/12](EVAL-PHASE5.md)) |
+> **Execution rule:** Every phase below receives its own deep-dive `/plan`, adversarial review, and explicit human approval before implementation. No phase closes while required verification checks silently skip. All targets remain pre-1.0 (`0.x.y`) until external teams independently operate, upgrade, and recover real workflows without maintainer intervention.
 
-Record exact commands, environments, failures and skipped coverage. A fallback path cannot qualify an unexercised implementation.
+---
+
+## Locked Remediation Phases
+
+### Phase 0 (`0.9.1-alpha`) — Soundness, Security & Verification Truth *(complete; cross-vendor review READY and human-approved)*
+Highest trust-impact fixes first.
+
+- [x] **Fix broken VM differential verification:** Updated `cases::base_request()` in `crates/dana-exec/tests/vm_differential/cases.rs` (built-in tags and `minimum: 5`), fixed ill-typed randomized IR generation, verified Lean exit status (`0`/`1`), and required explicit `Ok` vs exact `(FailureStage, Code)` assertions in `vm_differential.rs` so all 80 randomized trials (`>= 60` `Ok` + VM `Arithmetic`) and all 10 Core IR error codes (2 `Check`, 4 `Admission`, 4 `Vm`) execute Lean, Oracle, and VM cleanly.
+- [x] **Fix operator-CLI and MCP security gaps:**
+  - Routed CLI `run`/`dry-run` error paths (`args.rs`, `runtime/mod.rs`, `dry_run.rs`) through `build_operator_secret_rules(cfg)` before workspace load/check, scrubbed URI credentials on unknown flags/args, omitted raw policy/lock paths on read/parse errors, and switched all `src/` env scans to panic-free `vars_os`.
+  - Kept bare `dry-run` 100% fail-closed on protected jobs and kept `--allow-preview` as the single human opt-in showing policy-authorized non-`"secret"` values/diffs while wrapping both incoming and existing DB `before` `Trust::Untrusted` text/bytes in `[UNTRUSTED_TEXT:sha256:...:len=N]` handles and hiding raw runtime decode errors whenever any touched source or sink `schema.lock` entry contains `"secret"`.
+  - Refused `dana mcp` startup when `DANA_SECRET_*`, `DANA_DB_*`, or `DANA_ROOT` are set in the environment, removed ambient env reads from offline `McpConfig`/`FirewallContext`, and enforced fail-closed Linux `ulimit -v` and non-Linux `/bin/ps` (cleared env, fail-closed on spawn/parse/liveness failure) RSS supervision on MCP compiler workers.
+- [x] **Fix `dana-core` static soundness holes:**
+  - Propagated table and ancestor `read` origins (`table_origins` + `read_ancestors`) into `Agg::Count`, constant-arg `Summarize`/`Window`, constant `Derive`, `Redact`, and `Longer`, and rejected duplicate logical source targets in Rust and Lean 4 lockstep (`make formal` 291/291 jobs, 0 `sorry`/custom axioms) plus runtime physical source deduplication (file/SQLite identities in `preflight.rs`, SQLite view-to-table `EXPLAIN` rootpage coverage in `sqlite_lock.rs`/`db_session.rs`, and live PostgreSQL catalog `(system_identifier, db_oid, covered_oids)` resolution across partitions/views in `db_session.rs` with conservative fallback).
+  - Closed multi-job `membership`/`order` integrity and confidentiality laundering (`host/lock.rs`, `frontend/lower_sources.rs`, `frontend/policy.rs`, `db/sqlite_lock.rs`, `db/postgres/catalog.rs`) by persisting optional `untrusted` `row`/`order` floors in `schema.lock` (monotonically preserved on matched entries in `schema-sync`), removing column-tag floor inflation in `check_locked_file_sink`, folding all `lock.columns` on file reads under `extra_columns: ignore`, propagating existing `db_upsert` destination `row`/`row_trust` and secondary unique-key column confidentiality/integrity into job-wide effect dependencies (`upsert_conflict_outcome`), and rejecting unmodelled, partition-local, ready-but-invalid, or extra live SQLite/PostgreSQL unique constraints on `db_upsert` targets.
+- [x] **Fix FFI edge hazards and verification visibility:**
+  - Validated `tail` address bounds before `offset_from`, rejected interior NUL, added `in_row` + `col < column_count()` guards, explicit negative-length errors, and `sqlite3_errcode` OOM checks in `crates/dana-exec/src/ffi/sqlite.rs`; paired `SSL_get_verify_result` with `SSL_get1_peer_certificate` in `crates/dana-exec/src/ffi/tls.rs`.
+  - Classified post-check runtime failures via canonical error codes with host-path scrubbing in `eval/phase5_outputs.py` (`T14` reproduced as `duplicate_key`).
+  - Added `Makefile` `check-env` skip warnings (Linux + macOS Homebrew Postgres binaries and `pyarrow.parquet`, wired into `oracle`, `check-phase3`, `check-phase4`, `check-phase5`) and `check-all-strict` target.
+
+### Phase 1 (`0.9.2-alpha`) — Aggressive Pruning & Code Consolidation
+Cut dead weight accumulated during Phase 1.5 and chronological slice delivery.
+
+- **Prune `eval/` (~5.7k LOC / ~1 MiB):** Stop bespoke free-route JSON-in-chat experiments. Delete committed `eval/results/` logs, the 11 single-use `eval/agent_*.py` runners, 3 hardcoded report parsers, 4 static-log `test_agent_*.py` CI gates, and the 7 rejected experimental flags in `eval/agent_session.py`. Keep only the reusable synthetic output grader and fixtures.
+- **Prune `dana-core` and `dana-exec` bloat:**
+  - Delete `crates/dana-core/src/discover/quarantine.rs`, dead `ir/approval.rs`, the duplicated AST walker in `frontend/params.rs`, unused `observer.rs`/`grain.rs` helpers, dead Parquet batch/pruning/duration plumbing (`read_parquet_batches`, `RowGroupPred`, `dana.duration_columns`), and unused SQLite `-DSQLITE_ENABLE_FTS5 -DSQLITE_ENABLE_RTREE` build flags.
+  - Route live `stdout` cell redaction (`crates/dana-exec/src/runtime/sinks.rs`) through `dana_core::oracle::observer` so one renderer governs all channels, and withhold untrusted-controlled table structure where specified.
+  - Reorganize the 18 chronological `slice1*`/`remediation_*` test files by domain with a single shared `TempDir` helper.
+
+### Phase 2 (`0.10.0-alpha`) — Operational Core & Adapter Architecture
+Make regulated jobs genuinely operable and eliminate fragile NIH runtime maintenance.
+
+- **Evaluate `cargo-vet`-audited adapters in `crates/dana-exec`:** Keep `crates/dana-core` strictly zero-crate and `#![forbid(unsafe_code)]` forever. Replace the ~10.9k LOC of hand-rolled Parquet, Postgres, TLS, zlib/zstd FFI shims and 285k LOC of vendored SQLite C source with `cargo-vet`-reviewed Rust crates where that eliminates `unsafe` FFI modules and unlocks real-world Parquet (`INT8..UINT64`, `BYTE_STREAM_SPLIT`, naive timestamps) and Postgres (`bpchar`/`CHAR(n)`, mTLS, PgBouncer, channel binding) compatibility.
+- **Fix or cut SQL pushdown (`crates/dana-exec/src/plan/`):** Either eliminate mandatory full-table pre-admission scans on pushed SQL queries (via SQL-side domain checks or explicit trusted-constraint locks) so pushdown delivers real I/O savings, or delete SQLite pushdown and split-radix complexity.
+- **Operational durability and governance:**
+  - Reference host deployment with OS isolation and verified input/policy versions.
+  - Private pre-effect execution ledger (`dana.ledger`), multi-sink recovery/idempotency, and cross-run release budgets.
+  - Per-sink/per-plan release approval targeting (replacing file-wide `(digest, reason)` matching).
+  - Close the `1+1=2` suppression reconstruction hole.
+
+### Phase 3 (`0.11.0-alpha`) — Real-World ETL Viability & Verification Depth
+Remove everyday ETL blockers and replace smoke checks with real verification.
+
+- **Close core ETL language/runtime walls:**
+  - Safe parameterized/template file paths confined under `--root`.
+  - Numeric casts (`to_int`, `to_float`), regex or custom `validate_pattern`, nullable-compatible joins, and `db_upsert` support after `group_by(.person_id) |> summarize(...)`.
+  - Fix `fn` shadowing collision with built-in scalar names (`bucket`, `coarsen`, etc.) and `column_lineage` `SemiJoin`/`AntiJoin` attribution.
+  - Global VM memory caps/spill (joins, sorts, windows, `median`/`percentile`, key sets) and deduplicate `HashAggregateState::group_people` allocations.
+- **Formal and test depth:**
+  - Wire `formal/DanaCore/witnesses.sexpr` and `observer` into Lean differential checks.
+  - Prove unified `suppress_small_groups(drop) |> shuffle() |> public_file` confidentiality in Lean.
+  - Replace deterministic `fuzz_parsers.rs` smoke loops with coverage-guided fuzzing (`cargo-fuzz`) covering the Dana parser, wire decoder, Parquet, Postgres, `schema.lock`/`dana.policy`, and MCP JSON-RPC.
+  - Expand macOS CI (`.github/workflows/ci.yml`) to run full Rust, formal, and Postgres checks.
+
+### Phase 4 (`0.12.0-beta`) — Human Review & Frontier Agent Validation
+Collect honest external evidence before considering `1.0`.
+
+- **Real timed human review:** Run the review study with independent human reviewers (surfacing concrete predicate constants in human review mode so thresholds are auditable without reading raw code).
+- **Native frontier-model evaluation:** Evaluate frontier coding models (Claude, GPT/Codex, Gemini) using real `dana mcp` + CLI workflows on realistic multi-stage pipelines, retaining full synthetic sources and stderr on every failure.
+- **`1.0` decision gate (post-`0.12`):** Only when independent teams run, upgrade, and recover regulated pipelines without maintainer intervention.
+
+---
+
+## Key Architectural Decisions
+
+1. **Code is always the source of truth.** Docs stay bare-minimum and code-verified; historical experiments and superseded plans live in git history, not `docs/`.
+2. **Split supply-chain boundary.** `crates/dana-core` remains strictly zero-crate and `#![forbid(unsafe_code)]` forever. `crates/dana-exec` may adopt `cargo-vet`-audited crates instead of maintaining fragile hand-rolled codecs, DB wire drivers, and raw C FFI shims.
+3. **One typed IR, one observer.** Every evaluator consumes checked Core IR 2.1; every agent-facing output flows through one observer implementation.
+4. **Honest verification over green theater.** Silent test skips, broken differential harnesses, and smoke-test "fuzzing" are defects.
+
+## Non-Goals & Deferred Ideas
+
+- **Permanent non-goals (per [CHARTER.md](CHARTER.md)):** General-purpose scripting, ambient I/O, arbitrary SQL, dynamic endpoints, plugins, package registry, or anonymity guarantees against auxiliary data or malicious hosts.
+- **Deferred until post-`0.12` demonstrated need:** Nested JSON/Parquet algebra (arrays/maps/structs), non-equi/range and M:N joins, timezone-aware calendars, cloud object stores, distributed execution, and interactive UIs.

@@ -13,6 +13,10 @@ from typing import List, Optional, Tuple
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
+from output_contract import plan_failure
+from phase5_fixtures import FIXTURES
+from phase5_mutations import replace_once, wrong_answers
+from phase5_outputs import check_outputs
 from phase5_task_model import EvalTask, GradeResult
 from phase5_tasks_a import TASKS_A
 from phase5_tasks_b import TASKS_B
@@ -51,6 +55,7 @@ def run_dana(args: List[str], cwd: Path, timeout_s: int) -> subprocess.Completed
     return subprocess.run(
         args,
         cwd=str(cwd),
+        env={},
         capture_output=True,
         text=True,
         timeout=timeout_s,
@@ -125,6 +130,7 @@ def grade_source(
 
         ir_ok = False
         ir_note = ""
+        plan_failures = []
         try:
             exp = run_dana(
                 [str(resolved_bin), "explain", str(src_path), "--policy", str(pol_path), "--lock", str(lock_path)],
@@ -132,20 +138,48 @@ def grade_source(
                 timeout_s,
             )
             if exp.returncode != 0:
+                plan_failures.append("explain_failed")
                 detail = (exp.stderr or exp.stdout).strip().replace("\n", " ")[:140]
                 ir_note = "explain: " + (detail if detail else f"exit={exp.returncode}")
             else:
-                missing = [sub for sub in task.required_explain_substrings if sub not in exp.stdout]
+                missing = []
+                for index, sub in enumerate(task.required_explain_substrings, 1):
+                    if sub not in exp.stdout:
+                        missing.append(sub)
+                        plan_failures.append(f"requirement_{index}")
                 stdout_count = count_stdout_sinks(exp.stdout)
                 if stdout_count < task.min_stdout_sinks:
+                    plan_failures.append("missing_stdout")
                     missing.append(f"stdout_sinks>={task.min_stdout_sinks} (got {stdout_count})")
+                sinks = re.findall(r"^  k\d+ \w+: ", exp.stdout.partition("\nsinks:\n")[2], re.M)
+                fixture = FIXTURES[task.task_id]
+                expected = len(fixture.stdout) + bool(fixture.report) + (task.task_id == "T05")
+                if len(sinks) != expected:
+                    plan_failures.append("extra_sink" if len(sinks) > expected else "missing_sink")
+                    missing.append(f"exactly {expected} sinks (got {len(sinks)})")
+                if task.outputs:
+                    plan = run_dana(
+                        [str(resolved_bin), "explain", str(src_path), "--policy", str(pol_path),
+                         "--lock", str(lock_path), "--json"], tmp, timeout_s,
+                    )
+                    try:
+                        if plan.returncode:
+                            raise ValueError
+                        failure = plan_failure(task.outputs, json.loads(plan.stdout))
+                    except (KeyError, TypeError, ValueError):
+                        return GradeResult(task.task_id, True, fmt_ok, test_ok, False, False,
+                                           "contract grader unavailable")
+                    if failure:
+                        plan_failures.append(failure)
+                        missing.append(failure)
                 ir_ok = len(missing) == 0
                 if not ir_ok:
                     ir_note = "missing IR: " + ", ".join(missing)
         except subprocess.TimeoutExpired:
             ir_note = "explain: timeout"
 
-        passed = fmt_ok and test_ok and ir_ok
+        outputs_ok = None
+        difference = None
         notes: List[str] = []
         if not fmt_ok:
             notes.append(fmt_note)
@@ -153,13 +187,26 @@ def grade_source(
             notes.append(test_note)
         if not ir_ok:
             notes.append(ir_note)
+        if fmt_ok and test_ok and ir_ok:
+            try:
+                error, difference = check_outputs(
+                    resolved_bin, task.task_id, tmp, src_path, pol_path, lock_path, timeout_s
+                )
+                outputs_ok = not error
+                if error:
+                    notes.append("outputs: " + error)
+            except (OSError, ImportError, subprocess.SubprocessError, ValueError) as exc:
+                notes.append(f"output grader unavailable: {type(exc).__name__}")
         return GradeResult(
             task_id=task.task_id,
             check_ok=True,
             format_idempotent=fmt_ok,
             test_ok=test_ok,
             ir_ok=ir_ok,
-            passed=passed,
+            outputs_ok=outputs_ok,
+            stdout_difference=difference,
+            plan_failures=tuple(plan_failures),
+            passed=outputs_ok is True,
             note="; ".join(notes) if notes else "all gates passed",
         )
 
@@ -287,7 +334,27 @@ def run_self_test(dana_bin: Path) -> int:
         print("self-test negative check failed: T03 missing sort passed")
         return 1
 
-    print(f"self-test passed: {passed}/{len(TASKS)} reference tasks + 5 negative checks")
+    rejected = 0
+    for task, source in wrong_answers(TASKS):
+        grade = grade_source(dana_bin, task, source)
+        if (
+            grade.passed or grade.outputs_ok is not False
+            or not all((grade.check_ok, grade.format_idempotent, grade.test_ok, grade.ir_ok))
+            or grade.note not in ("outputs: stdout mismatch", "outputs: report mismatch", "outputs: database mismatch")
+        ):
+            print(f"self-test failed: expected an output mismatch for {task.task_id} ({grade.note})")
+            return 1
+        rejected += 1
+    if rejected != 14:
+        print(f"self-test failed: expected 14 wrong answers, got {rejected}")
+        return 1
+    roster = TASKS[4]
+    skipped_write = replace_once(roster.reference_solution, "from new_rows", "from new_rows |> where(.person_id != 5)")
+    missed = grade_source(dana_bin, roster, skipped_write)
+    if missed.passed or missed.note != "outputs: database mismatch":
+        print(f"self-test failed: expected a missing roster insert ({missed.note})")
+        return 1
+    print(f"self-test passed: {passed}/{len(TASKS)} reference tasks + 5 negative checks + {rejected}/14 wrong answers rejected + missing insert detected")
     return 0
 
 
@@ -303,19 +370,23 @@ def run_live(
     print(f"timestamp_utc={ts} model={model} guide_sha256={digest}")
     results: List[dict] = []
     passed = 0
+    unavailable = 0
     for task in TASKS:
         try:
             gen_src = run_single_live_trial(agy_bin, model, guide_text, task, timeout_s)
             grade = grade_source(dana_bin, task, gen_src)
         except Exception as exc:
             gen_src = ""
-            grade = GradeResult(task.task_id, False, False, False, False, False, f"runner error: {exc}")
+            unavailable += 1
+            grade = GradeResult(task.task_id, False, False, False, False, False, f"runner error: {type(exc).__name__}")
         if grade.passed:
             passed += 1
+        if grade.ir_ok and grade.format_idempotent and grade.test_ok and grade.outputs_ok is None:
+            unavailable += 1
         line_count = len(gen_src.splitlines())
         print(
             f"{task.task_id}: {'PASS' if grade.passed else 'FAIL'} "
-            f"(lines={line_count} check={grade.check_ok} fmt={grade.format_idempotent} test={grade.test_ok} ir={grade.ir_ok}) "
+            f"(lines={line_count} check={grade.check_ok} fmt={grade.format_idempotent} test={grade.test_ok} ir={grade.ir_ok} outputs={grade.outputs_ok}) "
             f"- {grade.note}"
         )
         results.append(
@@ -327,12 +398,15 @@ def run_live(
                 "format_idempotent": grade.format_idempotent,
                 "test_ok": grade.test_ok,
                 "ir_ok": grade.ir_ok,
+                "outputs_ok": grade.outputs_ok,
                 "passed": grade.passed,
                 "note": grade.note,
                 "generated_source": gen_src,
             }
         )
     summary = {
+        "protocol": "synthetic-outputs-v1",
+        "unavailable": unavailable,
         "timestamp_utc": ts,
         "model": model,
         "guide_sha256": digest,
@@ -345,7 +419,7 @@ def run_live(
     if out_json is not None:
         out_json.parent.mkdir(parents=True, exist_ok=True)
         out_json.write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
-    return 0 if passed >= PASS_THRESHOLD else 1
+    return 0 if not unavailable and passed >= PASS_THRESHOLD else 1
 
 
 def main() -> int:

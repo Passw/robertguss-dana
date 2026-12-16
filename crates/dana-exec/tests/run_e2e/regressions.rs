@@ -358,3 +358,382 @@ test "fixture only" {
     );
     Ok(())
 }
+
+#[test]
+fn adversarial_r1_source_aliasing_before_trust_and_cli_redaction()
+-> Result<(), Box<dyn std::error::Error>> {
+    let dir = super::TempDir::new("adv_r1")?;
+
+    #[cfg(unix)]
+    {
+        let root = dir.path.join("alias_root");
+        std::fs::create_dir_all(&root)?;
+        let a_csv = root.join("a.csv");
+        let b_csv = root.join("b.csv");
+        std::fs::write(&a_csv, "id\n1\n")?;
+        std::fs::hard_link(&a_csv, &b_csv)?;
+        std::fs::write(
+            dir.path.join("alias.policy"),
+            "allow read file \"a.csv\" []\nallow read file \"b.csv\" []\n",
+        )?;
+        std::fs::write(
+            dir.path.join("alias.lock"),
+            "file \"a.csv\" {\n  row []\n  order []\n  id: bigint []\n}\nfile \"b.csv\" {\n  row []\n  order []\n  id: bigint []\n}\n",
+        )?;
+        std::fs::write(
+            dir.path.join("alias.dana"),
+            br#"
+schema R { id: Int }
+source a = file("a.csv") as R
+source b = file("b.csv") as R
+pipeline ca = a.ok |> summarize(n: count())
+pipeline cb = b.ok |> summarize(n: count())
+pipeline u = ca |> union(cb) |> summarize(tot: sum(.n))
+sink out = stdout from u
+"#,
+        )?;
+        let out = super::run_cmd(
+            &[
+                "run",
+                "--root",
+                "alias_root",
+                "--policy",
+                "alias.policy",
+                "--lock",
+                "alias.lock",
+                "alias.dana",
+            ],
+            &dir.path,
+            &[],
+        )?;
+        assert!(!out.status.success());
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            err.contains("multiple file sources alias the same file"),
+            "stderr={err}"
+        );
+    }
+
+    let db_path = dir.path.join("before_trust.db");
+    {
+        let conn = dana_exec::ffi::SqliteConn::open_nofollow(
+            db_path.to_str().ok_or("utf8")?,
+            dana_exec::ffi::SqliteOpenMode::ReadWriteCreate,
+        )?;
+        conn.execute_batch(
+            "CREATE TABLE dst (id INTEGER PRIMARY KEY NOT NULL, bio TEXT NOT NULL);
+             INSERT INTO dst (id, bio) VALUES (1, 'EXISTING_UNTRUSTED_INJECTION');
+             CREATE TABLE sec_tbl (id INTEGER PRIMARY KEY NOT NULL, secret_col TEXT NOT NULL);
+             INSERT INTO sec_tbl (id, secret_col) VALUES (0, 'TOP_SECRET_VALUE');",
+        )?;
+    }
+    let root2 = dir.path.join("r2");
+    std::fs::create_dir_all(&root2)?;
+    std::fs::write(root2.join("in.csv"), "id,bio\n1,CLEAN_TRUSTED_UPDATE\n")?;
+    std::fs::write(
+        dir.path.join("bt.policy"),
+        "allow read file \"in.csv\" [pii]\nallow read db Store \"dst\" [pii]\nallow write db Store \"dst\" [pii]\nallow export db Store \"dst\" [pii]\nallow read db Store \"sec_tbl\" [secret]\n",
+    )?;
+    std::fs::write(
+        dir.path.join("bt.lock"),
+        "database Store sqlite\ntable \"dst\" {\n  row [pii, untrusted]\n  order [pii, untrusted]\n  id: bigint []\n  bio: text [pii, untrusted]\n  key(.id)\n}\ntable \"sec_tbl\" {\n  row []\n  order []\n  id: bigint []\n  secret_col: text [secret]\n  key(.id)\n}\nfile \"in.csv\" {\n  row [pii]\n  order [pii]\n  id: bigint []\n  bio: text [pii, trusted]\n  key(.id)\n}\n",
+    )?;
+    std::fs::write(
+        dir.path.join("bt.dana"),
+        br#"
+schema R { id: Int bio: Text [pii] key(.id) }
+source s = file("in.csv") as R
+sink out = db_upsert(Store, "dst", key: .id, allows: [pii]) from s.ok
+"#,
+    )?;
+    let preview = super::run_cmd(
+        &[
+            "dry-run",
+            "--allow-preview",
+            "--root",
+            "r2",
+            "--policy",
+            "bt.policy",
+            "--lock",
+            "bt.lock",
+            "--db",
+            &format!("Store={}", db_path.display()),
+            "bt.dana",
+        ],
+        &dir.path,
+        &[],
+    )?;
+    let preview_out = super::assert_ok(&preview, "dry-run before_trust")?;
+    assert!(
+        !preview_out.contains("EXISTING_UNTRUSTED_INJECTION"),
+        "raw untrusted before value leaked: {preview_out}"
+    );
+    assert!(
+        preview_out.contains("[UNTRUSTED_TEXT:sha256:"),
+        "expected untrusted handle for before value: {preview_out}"
+    );
+    assert!(
+        preview_out.contains("-> \"CLEAN_TRUSTED_UPDATE\""),
+        "expected trusted after value: {preview_out}"
+    );
+
+    std::fs::write(
+        dir.path.join("sec_proj.dana"),
+        br#"
+schema IdOnly { id: Int key(.id) }
+source s = db(Store, "sec_tbl") as IdOnly
+pipeline p = s |> derive(boom: 1 / .id)
+sink out = stdout from p
+"#,
+    )?;
+    let sec_err = super::run_cmd(
+        &[
+            "dry-run",
+            "--allow-preview",
+            "--policy",
+            "bt.policy",
+            "--lock",
+            "bt.lock",
+            "--db",
+            &format!("Store={}", db_path.display()),
+            "sec_proj.dana",
+        ],
+        &dir.path,
+        &[],
+    )?;
+    assert!(!sec_err.status.success());
+    let sec_stderr = String::from_utf8_lossy(&sec_err.stderr);
+    assert!(
+        sec_stderr.contains("dry-run failed [stage=exec") && sec_stderr.contains("code=arithmetic"),
+        "unprojected secret column must trigger secret error masking: {sec_stderr}"
+    );
+
+    let typo = super::run_cmd(
+        &[
+            "dry-run",
+            "--db=Store=postgres://u:SUPER_SECRET_TYPO_PW@db.local:5432/prod",
+            "bt.dana",
+        ],
+        &dir.path,
+        &[],
+    )?;
+    assert!(!typo.status.success());
+    let typo_err = String::from_utf8_lossy(&typo.stderr);
+    assert!(
+        !typo_err.contains("SUPER_SECRET_TYPO_PW"),
+        "typo flag leaked URI password: {typo_err}"
+    );
+    assert!(
+        typo_err.contains("[REDACTED:secret]"),
+        "expected redacted marker in typo flag error: {typo_err}"
+    );
+
+    let missing_pol = super::run_cmd(
+        &[
+            "dry-run",
+            "--policy",
+            "/tmp/hidden_host_dir_999/nope.policy",
+            "bt.dana",
+        ],
+        &dir.path,
+        &[],
+    )?;
+    assert!(!missing_pol.status.success());
+    let mp_err = String::from_utf8_lossy(&missing_pol.stderr);
+    assert!(
+        !mp_err.contains("hidden_host_dir_999"),
+        "missing policy error leaked host path: {mp_err}"
+    );
+
+    let bad_codec = super::run_cmd(
+        &[
+            "run",
+            "--parquet-compression",
+            "postgres://test:REDACTION_FIXTURE@localhost/example",
+            "bt.dana",
+        ],
+        &dir.path,
+        &[],
+    )?;
+    assert!(!bad_codec.status.success());
+    let bc_err = String::from_utf8_lossy(&bad_codec.stderr);
+    assert!(
+        !bc_err.to_ascii_lowercase().contains("redaction_fixture"),
+        "parquet compression error leaked URI credentials: {bc_err}"
+    );
+    assert!(
+        bc_err.contains("[REDACTED:secret]"),
+        "expected redacted marker in parquet compression error: {bc_err}"
+    );
+
+    let uri_fixture = "postgres://test:REDACTION_FIXTURE@localhost/example";
+    for args in [
+        vec![
+            "infer-schema",
+            "--policy",
+            "bt.policy",
+            "--lock",
+            "bt.lock",
+            "file",
+            uri_fixture,
+        ],
+        vec![
+            "check",
+            "--param",
+            "postgres://test:REDACTION_FIXTURE@localhost/example=a",
+            "--param",
+            "postgres://test:REDACTION_FIXTURE@localhost/example=b",
+            "bt.dana",
+        ],
+        vec!["explain", uri_fixture],
+    ] {
+        let out = super::run_cmd(&args, &dir.path, &[])?;
+        assert!(!out.status.success(), "args={args:?}");
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            !err.to_ascii_lowercase().contains("redaction_fixture"),
+            "CLI leaked URI credentials for args={args:?}: {err}"
+        );
+        assert!(
+            err.contains("[REDACTED:secret]"),
+            "expected redacted marker for args={args:?}: {err}"
+        );
+    }
+
+    let extra_uk_db = dir.path.join("extra_uk.db");
+    {
+        let conn = dana_exec::ffi::SqliteConn::open_nofollow(
+            extra_uk_db.to_str().ok_or("utf8")?,
+            dana_exec::ffi::SqliteOpenMode::ReadWriteCreate,
+        )?;
+        conn.execute_batch(
+            "CREATE TABLE src (id INTEGER PRIMARY KEY NOT NULL, note TEXT NOT NULL);
+             INSERT INTO src (id, note) VALUES (1, 'a');
+             CREATE TABLE dst (id INTEGER PRIMARY KEY NOT NULL, note TEXT NOT NULL UNIQUE);",
+        )?;
+    }
+    std::fs::write(
+        dir.path.join("uk.policy"),
+        "allow read db Store \"src\" []\nallow write db Store \"dst\" []\n",
+    )?;
+    std::fs::write(
+        dir.path.join("uk.lock"),
+        "database Store sqlite\ntable \"dst\" {\n  row []\n  order []\n  id: bigint []\n  note: text [untrusted]\n  key(.id)\n}\ntable \"src\" {\n  row []\n  order []\n  id: bigint []\n  note: text [untrusted]\n  key(.id)\n}\n",
+    )?;
+    std::fs::write(
+        dir.path.join("uk.dana"),
+        br#"
+schema R { id: Int note: Text [untrusted] key(.id) }
+source s = db(Store, "src") as R
+sink out = db_upsert(Store, "dst", key: .id, allows: []) from s
+"#,
+    )?;
+    let uk_run = super::run_cmd(
+        &[
+            "run",
+            "--policy",
+            "uk.policy",
+            "--lock",
+            "uk.lock",
+            "--db",
+            &format!("Store={}", extra_uk_db.display()),
+            "uk.dana",
+        ],
+        &dir.path,
+        &[],
+    )?;
+    assert!(!uk_run.status.success());
+    let uk_err = String::from_utf8_lossy(&uk_run.stderr);
+    assert!(
+        uk_err.contains("unique constraint (note) absent from schema.lock"),
+        "extra live SQLite UNIQUE constraint must fail upsert lock verification: {uk_err}"
+    );
+
+    let view_alias_db = dir.path.join("view_alias.db");
+    {
+        let conn = dana_exec::ffi::SqliteConn::open_nofollow(
+            view_alias_db.to_str().ok_or("utf8")?,
+            dana_exec::ffi::SqliteOpenMode::ReadWriteCreate,
+        )?;
+        conn.execute_batch(
+            "CREATE TABLE t (id INTEGER PRIMARY KEY NOT NULL);
+             INSERT INTO t (id) VALUES (1);
+             CREATE VIEW v AS SELECT id FROM t;
+             CREATE TABLE t2 (id INTEGER PRIMARY KEY NOT NULL);
+             INSERT INTO t2 (id) VALUES (2);
+             CREATE VIEW v2 AS SELECT id FROM t2;",
+        )?;
+    }
+    std::fs::write(
+        dir.path.join("va.policy"),
+        "allow read db Store \"t\" []\nallow read db Store \"t2\" []\nallow read db Store \"v\" []\nallow read db Store \"v2\" []\n",
+    )?;
+    std::fs::write(
+        dir.path.join("va.lock"),
+        "database Store sqlite\ntable \"t\" {\n  row []\n  order []\n  id: bigint []\n  key(.id)\n}\ntable \"t2\" {\n  row []\n  order []\n  id: bigint []\n  key(.id)\n}\ntable \"v\" {\n  row []\n  order []\n  id: bigint? []\n}\ntable \"v2\" {\n  row []\n  order []\n  id: bigint? []\n}\n",
+    )?;
+    std::fs::write(
+        dir.path.join("va_bad.dana"),
+        br#"
+schema R { id: Int }
+schema V { id: Int? }
+source a = db(Store, "t") as R
+source b = db(Store, "v") as V
+pipeline ca = a |> summarize(n: count())
+pipeline cb = b |> summarize(n: count())
+pipeline u = ca |> union(cb) |> summarize(tot: sum(.n))
+sink out = stdout from u
+"#,
+    )?;
+    let va_bad = super::run_cmd(
+        &[
+            "run",
+            "--policy",
+            "va.policy",
+            "--lock",
+            "va.lock",
+            "--db",
+            &format!("Store={}", view_alias_db.display()),
+            "va_bad.dana",
+        ],
+        &dir.path,
+        &[],
+    )?;
+    assert!(!va_bad.status.success());
+    let va_err = String::from_utf8_lossy(&va_bad.stderr);
+    assert!(
+        va_err.contains("alias the same SQLite table"),
+        "SQLite view + base table overlap must fail: {va_err}"
+    );
+
+    std::fs::write(
+        dir.path.join("va_ok.dana"),
+        br#"
+schema R { id: Int }
+schema V { id: Int? }
+source a = db(Store, "t") as R
+source b = db(Store, "v2") as V
+pipeline ca = a |> summarize(n: count())
+pipeline cb = b |> summarize(n: count())
+pipeline u = ca |> union(cb) |> summarize(tot: sum(.n))
+sink out = stdout from u
+"#,
+    )?;
+    let va_ok = super::run_cmd(
+        &[
+            "run",
+            "--policy",
+            "va.policy",
+            "--lock",
+            "va.lock",
+            "--db",
+            &format!("Store={}", view_alias_db.display()),
+            "va_ok.dana",
+        ],
+        &dir.path,
+        &[],
+    )?;
+    let va_out = super::assert_ok(&va_ok, "disjoint SQLite table + view")?;
+    assert!(va_out.contains("2"), "expected tot=2, got: {va_out}");
+    Ok(())
+}

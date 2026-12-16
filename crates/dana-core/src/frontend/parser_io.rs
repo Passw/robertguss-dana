@@ -1,7 +1,13 @@
 #![forbid(unsafe_code)]
 use super::Parser;
-use crate::frontend::{Diagnostic, ast::*, lexer::TokenKind};
+use crate::frontend::{Diagnostic, Span, ast::*, lexer::TokenKind};
 use crate::ir::{Base, ExtraColumns};
+
+fn table_syntax(error: Diagnostic) -> Diagnostic {
+    error.with_hint(
+        "Use a literal like table { | id | | --- | | 1 | }. Start and end each row with '|', keep the same column count and put one '---' per column below the header.",
+    )
+}
 
 impl Parser {
     pub(crate) fn parse_source(&mut self) -> Result<SourceDecl, Diagnostic> {
@@ -152,42 +158,81 @@ impl Parser {
         }
     }
 
+    fn table_bar(&mut self) -> Result<Span, Diagnostic> {
+        Ok(self
+            .expect(&TokenKind::Bar, "'|'")
+            .map_err(table_syntax)?
+            .span)
+    }
+
     fn parse_table_lit(&mut self) -> Result<TableLit, Diagnostic> {
-        let start = self.expect(&TokenKind::Table, "'table'")?.span;
-        self.expect(&TokenKind::LBrace, "'{'")?;
-        self.expect(&TokenKind::Bar, "'|'")?;
-        let mut headers = vec![self.expect_name()?];
-        self.expect(&TokenKind::Bar, "'|'")?;
+        let start = self
+            .expect(&TokenKind::Table, "'table'")
+            .map_err(table_syntax)?
+            .span;
+        self.expect(&TokenKind::LBrace, "'{'")
+            .map_err(table_syntax)?;
+        self.table_bar()?;
+        let mut headers = vec![self.expect_name().map_err(table_syntax)?];
+        self.table_bar()?;
         while self.cur().kind.is_name() {
             headers.push(self.expect_name()?);
-            self.expect(&TokenKind::Bar, "'|'")?;
+            self.table_bar()?;
         }
-        self.expect(&TokenKind::Bar, "'|'")?;
-        self.expect(&TokenKind::Dash, "'---'")?;
-        self.expect(&TokenKind::Bar, "'|'")?;
+        let separator = self.table_bar()?;
+        self.expect(&TokenKind::Dash, "'---'")
+            .map_err(table_syntax)?;
+        self.table_bar()?;
         let mut seps = 1usize;
         while self.at(&TokenKind::Dash) {
             self.advance();
-            self.expect(&TokenKind::Bar, "'|'")?;
+            self.table_bar()?;
             seps += 1;
         }
+        let cells = if headers.len() == 1 { "cell" } else { "cells" };
         if seps != headers.len() {
-            return Err(self.err("table separator width does not match header width"));
+            return Err(table_syntax(
+                Diagnostic::new(
+                    "E0002",
+                    Some(separator),
+                    "table separator width does not match header width",
+                )
+                .with_detail(format!(
+                    "Expected {} separator {cells}, found {seps}.",
+                    headers.len()
+                )),
+            ));
         }
         let mut rows = Vec::new();
-        while self.eat(&TokenKind::Bar) {
+        while self.at(&TokenKind::Bar) {
+            let row_start = self.advance().span;
             let mut row = vec![self.parse_expr()?];
-            self.expect(&TokenKind::Bar, "'|'")?;
+            self.table_bar()?;
             while !self.at(&TokenKind::Bar) && !self.at(&TokenKind::RBrace) {
                 row.push(self.parse_expr()?);
-                self.expect(&TokenKind::Bar, "'|'")?;
+                self.table_bar()?;
             }
             if row.len() != headers.len() {
-                return Err(self.err("table row width does not match header width"));
+                return Err(table_syntax(
+                    Diagnostic::new(
+                        "E0002",
+                        Some(row_start),
+                        "table row width does not match header width",
+                    )
+                    .with_detail(format!(
+                        "In data row {}, expected {} {cells}, found {}.",
+                        rows.len() + 1,
+                        headers.len(),
+                        row.len()
+                    )),
+                ));
             }
             rows.push(row);
         }
-        let end = self.expect(&TokenKind::RBrace, "'}'")?.span;
+        let end = self
+            .expect(&TokenKind::RBrace, "'}'")
+            .map_err(table_syntax)?
+            .span;
         Ok(TableLit {
             headers,
             rows,

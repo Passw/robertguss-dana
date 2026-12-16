@@ -7,10 +7,10 @@ use crate::{
     discover::catalog::entry_tags_within_grant,
     host::lock::{DbEngine, EntryLock, SchemaLock},
     ir::{
-        Adapter, Context, Destination, Grant, Label, Program, Risk, Target, Wire,
+        Adapter, Base, Context, Destination, Grant, Label, Program, Risk, Target, Trust, Wire,
         check::{CheckErr, NodeId},
         hex,
-        integrity::sink_residual_outcome,
+        integrity::{delimited, sink_residual_outcome},
         release::is_certified_person_id,
     },
 };
@@ -39,7 +39,6 @@ pub fn verify_destination_locks(
             .get(idx)
             .or_else(|| checked.meta.sink_spans.get(idx))
             .copied();
-        let outcome = sink_residual_outcome(p, Some(&checked.context), s.plan);
         match &s.ty.0 {
             Destination::Stdout => continue,
             Destination::File(path, ..) => {
@@ -88,7 +87,6 @@ pub fn verify_destination_locks(
                         ),
                     ));
                 }
-                check_db_upsert_lock(p, s, &outcome, lock, span)?;
             }
             Destination::File(path, _, _) => {
                 if let Some(lk) = lock
@@ -105,13 +103,199 @@ pub fn verify_destination_locks(
                             ),
                         ));
                     }
-                    check_locked_file_sink(p, s, path, &outcome, dest_lock, span)?;
+                }
+            }
+            Destination::Stdout => {}
+        }
+    }
+
+    let conflict = upsert_conflict_outcome(p, lock);
+    let job_ctrl = if crate::ir::integrity::control_trusted(p) && conflict.trust == Trust::Trusted {
+        Trust::Trusted
+    } else {
+        Trust::Untrusted
+    };
+    if !conflict.tags.is_empty() && !checked.context.export_enabled {
+        return Err(Diagnostic::new(
+            "E0203",
+            None,
+            "export denied: regulated job requires --allow-export",
+        ));
+    }
+
+    for (idx, s) in p.sinks.iter().enumerate() {
+        let span = checked.meta.sink_spans.get(idx).copied();
+        let dest_span = checked
+            .meta
+            .sink_dest_spans
+            .get(idx)
+            .or_else(|| checked.meta.sink_spans.get(idx))
+            .copied();
+        let outcome = sink_residual_outcome(p, Some(&checked.context), s.plan).join(&conflict);
+        match &s.ty.0 {
+            Destination::DbUpsert(conn, table, _) => {
+                if !conflict.tags.is_empty() {
+                    let target = Target::Db(conn.clone(), table.clone());
+                    check_conflict_sink_grants(
+                        &checked.context,
+                        s,
+                        &target,
+                        true,
+                        &outcome,
+                        dest_span,
+                    )?;
+                }
+                check_db_upsert_lock(p, s, &outcome, job_ctrl, lock, span)?;
+            }
+            Destination::File(path, private, sanitize) => {
+                if !conflict.tags.is_empty() {
+                    let target = Target::File(path.clone());
+                    check_conflict_sink_grants(
+                        &checked.context,
+                        s,
+                        &target,
+                        *private,
+                        &outcome,
+                        dest_span,
+                    )?;
+                }
+                if delimited(path)
+                    && !*sanitize
+                    && job_ctrl == Trust::Untrusted
+                    && s.ty.1.fields.iter().any(|f| f.ty.base == Base::Text)
+                {
+                    return Err(Diagnostic::new(
+                        "E0202",
+                        dest_span,
+                        format!(
+                            "unsanitized delimited sink '{path}' depends on untrusted control flow or unvalidated failures"
+                        ),
+                    )
+                    .with_hint("add sanitize_formulas: true on the delimited file sink"));
+                }
+                if let Some(lk) = lock
+                    && let Some(dest_lock) = lk.lookup_file(path)
+                {
+                    check_locked_file_sink(p, s, path, &outcome, job_ctrl, dest_lock, span)?;
                 }
             }
             Destination::Stdout => {}
         }
     }
     Ok(())
+}
+
+fn check_conflict_sink_grants(
+    ctx: &Context,
+    sink: &crate::ir::Sink,
+    target: &Target,
+    private: bool,
+    outcome: &Label,
+    span: Option<super::Span>,
+) -> Result<(), Diagnostic> {
+    let l = sink.ty.1.all().join(outcome);
+    if !l.within(&sink.ty.2) {
+        return Err(Diagnostic::new(
+            "E0201",
+            span,
+            format!("sink '{}' output tags exceed its allows list", sink.name),
+        ));
+    }
+    if !l.tags.is_empty() && !private {
+        let path = match target {
+            Target::File(p) => p.as_str(),
+            Target::Db(_, t) => t.as_str(),
+        };
+        return Err(Diagnostic::new(
+            "E0201",
+            span,
+            format!("protected file sink '{path}' requires private: true"),
+        ));
+    }
+    if !ctx
+        .grants
+        .iter()
+        .any(|g| matches!(g, Grant::AllowWrite(x, tags) if x == target && l.within(tags)))
+    {
+        return Err(Diagnostic::new(
+            "E0203",
+            span,
+            format!(
+                "missing or insufficient allow write grant for sink '{}'",
+                sink.name
+            ),
+        ));
+    }
+    if !ctx
+        .grants
+        .iter()
+        .any(|g| matches!(g, Grant::AllowExport(x, tags) if x == target && l.within(tags)))
+    {
+        return Err(Diagnostic::new(
+            "E0203",
+            span,
+            format!("missing allow export grant for sink '{}'", sink.name),
+        ));
+    }
+    Ok(())
+}
+
+#[must_use]
+pub fn upsert_conflict_outcome(program: &Program, lock: Option<&SchemaLock>) -> Label {
+    let mut out = Label {
+        tags: Vec::new(),
+        trust: Trust::Trusted,
+    };
+    let Some(lock) = lock else {
+        return out;
+    };
+    for sink in &program.sinks {
+        let Destination::DbUpsert(conn, table, keys) = &sink.ty.0 else {
+            continue;
+        };
+        let Some(dest_lock) = lock.lookup_db(conn, table) else {
+            continue;
+        };
+        let upsert_key: BTreeSet<&str> = keys.iter().map(String::as_str).collect();
+        let mut has_secondary = false;
+        for lk in &dest_lock.keys {
+            let is_upsert_key =
+                lk.len() == upsert_key.len() && lk.iter().all(|c| upsert_key.contains(c.as_str()));
+            if !is_upsert_key {
+                has_secondary = true;
+            }
+            for col in lk {
+                let col_lock = dest_lock.col(col);
+                if sink
+                    .ty
+                    .1
+                    .field(col)
+                    .is_ok_and(|f| f.label.trust == Trust::Untrusted)
+                    || col_lock.is_none_or(|c| c.effective_trust() == Trust::Untrusted)
+                {
+                    out.trust = Trust::Untrusted;
+                }
+                if !is_upsert_key {
+                    if let Some(c) = col_lock {
+                        out = out.join(&Label {
+                            tags: c.tags.clone(),
+                            trust: c.effective_trust(),
+                        });
+                    }
+                    if let Ok(f) = sink.ty.1.field(col) {
+                        out = out.join(&f.label);
+                    }
+                }
+            }
+        }
+        if has_secondary {
+            out = out.join(&Label {
+                tags: dest_lock.row.clone(),
+                trust: dest_lock.row_trust,
+            });
+        }
+    }
+    out
 }
 
 fn dest_lock_visible_to_grants(ctx: &Context, target: &Target, dest_lock: &EntryLock) -> bool {
@@ -241,6 +425,7 @@ fn check_db_upsert_lock(
     program: &Program,
     sink: &crate::ir::Sink,
     outcome: &Label,
+    ctrl: Trust,
     lock: Option<&SchemaLock>,
     span: Option<super::Span>,
 ) -> Result<(), Diagnostic> {
@@ -295,6 +480,15 @@ fn check_db_upsert_lock(
             ),
         ));
     }
+    if input.membership.trust.max(ctrl) > dest_lock.row_trust {
+        return Err(Diagnostic::new(
+            "E0203",
+            span,
+            format!(
+                "db_upsert cannot write untrusted membership or control flow into trusted {conn}.\"{table}\" row floor in schema.lock"
+            ),
+        ));
+    }
 
     let mut order_floor = dest_lock.order.clone();
     let ordering = dest_lock
@@ -313,6 +507,15 @@ fn check_db_upsert_lock(
             span,
             format!(
                 "db_upsert input order tags exceed {conn}.\"{table}\" order floor in schema.lock"
+            ),
+        ));
+    }
+    if input.order.trust.max(ctrl) > dest_lock.order_trust {
+        return Err(Diagnostic::new(
+            "E0203",
+            span,
+            format!(
+                "db_upsert cannot write untrusted order or control flow into trusted {conn}.\"{table}\" order floor in schema.lock"
             ),
         ));
     }
@@ -349,18 +552,13 @@ fn check_locked_file_sink(
     sink: &crate::ir::Sink,
     path: &str,
     outcome: &Label,
+    ctrl: Trust,
     dest_lock: &EntryLock,
     span: Option<super::Span>,
 ) -> Result<(), Diagnostic> {
     let input = &sink.ty.1;
     let plan_idx = sink.plan;
-    let mut all_lock_row = dest_lock.row.clone();
-    let mut all_lock_order = dest_lock.order.clone();
-    for c in &dest_lock.columns {
-        all_lock_row.extend(c.tags.iter().cloned());
-        all_lock_order.extend(c.tags.iter().cloned());
-    }
-    if !input.membership.join(outcome).within(&all_lock_row) {
+    if !input.membership.join(outcome).within(&dest_lock.row) {
         return Err(Diagnostic::new(
             "E0203",
             span,
@@ -369,11 +567,29 @@ fn check_locked_file_sink(
             ),
         ));
     }
-    if !input.order.join(outcome).within(&all_lock_order) {
+    if input.membership.trust.max(ctrl) > dest_lock.row_trust {
+        return Err(Diagnostic::new(
+            "E0203",
+            span,
+            format!(
+                "file sink '{path}' cannot write untrusted membership or control flow into trusted locked row floor"
+            ),
+        ));
+    }
+    if !input.order.join(outcome).within(&dest_lock.order) {
         return Err(Diagnostic::new(
             "E0203",
             span,
             format!("file sink '{path}' order tags exceed locked file floor (cannot relabel)"),
+        ));
+    }
+    if input.order.trust.max(ctrl) > dest_lock.order_trust {
+        return Err(Diagnostic::new(
+            "E0203",
+            span,
+            format!(
+                "file sink '{path}' cannot write untrusted order or control flow into trusted locked order floor"
+            ),
         ));
     }
     check_persisted_columns(

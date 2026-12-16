@@ -159,21 +159,35 @@ pub(super) fn prepare_resources(
     };
 
     let mut source_file_ids: BTreeSet<FileIdentity> = BTreeSet::new();
+    let mut source_sqlite_targets: BTreeSet<(FileIdentity, String)> = BTreeSet::new();
     for index in sources {
         let src = &program.sources[index];
-        if let Adapter::File(rel, _) = &src.ty.0 {
-            let host = fs_host
-                .as_ref()
-                .ok_or_else(|| "missing --root directory for file source".to_owned())?;
-            let (path, id) = host.resolve_existing_no_symlinks(rel)?;
-            if db_file_ids.contains(&id) {
-                return Err(format!(
-                    "source file '{rel}' overlaps a host SQLite database"
-                ));
+        match &src.ty.0 {
+            Adapter::File(rel, _) => {
+                let host = fs_host
+                    .as_ref()
+                    .ok_or_else(|| "missing --root directory for file source".to_owned())?;
+                let (path, id) = host.resolve_existing_no_symlinks(rel)?;
+                if db_file_ids.contains(&id) {
+                    return Err(format!(
+                        "source file '{rel}' overlaps a host SQLite database"
+                    ));
+                }
+                if !source_file_ids.insert(id) {
+                    return Err(format!("multiple file sources alias the same file '{rel}'"));
+                }
+                read_ids.insert(id);
+                read_paths.insert(path);
             }
-            read_ids.insert(id);
-            read_paths.insert(path);
-            source_file_ids.insert(id);
+            Adapter::Db(conn, table) => {
+                if let Some((DbBinding::SqlitePath(_), Some(id))) = db_resolved.get(conn)
+                    && !source_sqlite_targets.insert((*id, table.to_ascii_lowercase()))
+                {
+                    return Err(format!(
+                        "multiple database sources alias the same SQLite table '{conn}.{table}'"
+                    ));
+                }
+            }
         }
     }
 

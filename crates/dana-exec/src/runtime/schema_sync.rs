@@ -11,7 +11,7 @@ use dana_core::host::lock::{
 use dana_core::host::lock_fmt::{format_lock, merge_entry_preserving_floors};
 use dana_core::host::policy::Policy;
 use dana_core::host::{has_no_controls, is_ident, sanitize_display};
-use dana_core::ir::Target;
+use dana_core::ir::{Target, Trust};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::io::{self, Write};
@@ -106,7 +106,8 @@ pub fn parse_schema_sync_args(rest: &[String]) -> Result<SchemaSyncConfig, Strin
                 }
             }
             arg => {
-                let clean = sanitize_display(&redact_uri_credentials(arg));
+                let clean =
+                    dana_core::firewall::FirewallRules::<Vec<u8>>::default().scrub_error(arg);
                 return Err(format!(
                     "unexpected argument '{clean}' for dana schema-sync\nusage: dana schema-sync --db NAME=PATH_OR_URI... [--lock PATH] [--policy PATH]... [--schema NAME]..."
                 ));
@@ -348,7 +349,9 @@ fn sync_sqlite_db(
         )?;
         let proposed = EntryLock {
             row: Vec::new(),
+            row_trust: Trust::Trusted,
             order: Vec::new(),
+            order_trust: Trust::Trusted,
             columns: cols,
             keys: tbl.unique_keys,
         };
@@ -578,7 +581,9 @@ fn merge_postgres_tables(
         )?;
         let proposed = EntryLock {
             row: Vec::new(),
+            row_trust: Trust::Trusted,
             order: Vec::new(),
+            order_trust: Trust::Trusted,
             columns: cols,
             keys: tbl.unique_keys,
         };

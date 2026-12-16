@@ -1,6 +1,8 @@
 import dataclasses
 from typing import Tuple
 
+from output_contract import Output
+
 
 @dataclasses.dataclass(frozen=True)
 class EvalTask:
@@ -12,6 +14,8 @@ class EvalTask:
     required_explain_substrings: Tuple[str, ...]
     reference_solution: str
     min_stdout_sinks: int = 0
+    outputs: tuple[Output, ...] = ()
+    structured: bool = True
 
 
 @dataclasses.dataclass
@@ -23,3 +27,6 @@ class GradeResult:
     ir_ok: bool
     passed: bool
     note: str
+    outputs_ok: bool | None = None
+    plan_failures: Tuple[str, ...] = ()
+    stdout_difference: str | None = None

@@ -6,6 +6,20 @@ use crate::db::{SqlParam, split_pg_table_ref};
 use dana_core::host::lock::{EntryLock, NativeType};
 use std::collections::{BTreeMap, BTreeSet};
 
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum PgClusterId {
+    SystemIdentifier(String),
+    Unknown,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct PgTableIdentity {
+    pub cluster: PgClusterId,
+    pub db_oid: i64,
+    pub rel_oid: i64,
+    pub covered_oids: BTreeSet<i64>,
+}
+
 #[derive(Debug)]
 struct PgLiveCol {
     attnum: i16,
@@ -43,6 +57,15 @@ pub struct PgIntrospectedTable {
 impl PostgresClient {
     pub fn verify_table_lock(&mut self, table: &str, lock: &EntryLock) -> Result<(), String> {
         self.verify_table_lock_inner(table, lock, PgLockMode::Read)
+            .map(|_| ())
+    }
+
+    pub fn verify_table_lock_with_identity(
+        &mut self,
+        table: &str,
+        lock: &EntryLock,
+    ) -> Result<PgTableIdentity, String> {
+        self.verify_table_lock_inner(table, lock, PgLockMode::Read)
     }
 
     pub fn verify_table_lock_for_upsert(
@@ -52,6 +75,7 @@ impl PostgresClient {
         write_cols: &[String],
     ) -> Result<(), String> {
         self.verify_table_lock_inner(table, lock, PgLockMode::Upsert { write_cols })
+            .map(|_| ())
     }
 
     fn verify_table_lock_inner(
@@ -59,8 +83,9 @@ impl PostgresClient {
         table: &str,
         lock: &EntryLock,
         mode: PgLockMode<'_>,
-    ) -> Result<(), String> {
-        let (table_oid, relkind) = self.resolve_table_oid_and_kind(table)?;
+    ) -> Result<PgTableIdentity, String> {
+        let (identity, relkind) = self.resolve_table_identity_and_kind(table)?;
+        let table_oid = identity.rel_oid;
         if matches!(mode, PgLockMode::Upsert { .. }) && !matches!(relkind.as_str(), "r" | "p") {
             return Err(format!(
                 "PostgreSQL db_upsert target '{table}' is a view or materialized view (read-only)"
@@ -162,50 +187,125 @@ impl PostgresClient {
             }
         }
 
-        if !lock.keys.is_empty() {
+        let is_upsert = matches!(mode, PgLockMode::Upsert { .. });
+        if !lock.keys.is_empty() || is_upsert {
+            let locked_sets: Vec<BTreeSet<String>> = lock
+                .keys
+                .iter()
+                .map(|k| k.iter().cloned().collect())
+                .collect();
+            let mut rel_attnames: BTreeMap<(i64, i16), String> = attnum_to_name
+                .iter()
+                .map(|(&num, name)| ((table_oid, num), name.clone()))
+                .collect();
+            if is_upsert {
+                let desc_att_sql = "WITH RECURSIVE tree(oid) AS ( \
+                                        SELECT $1::oid \
+                                        UNION \
+                                        SELECT i.inhrelid \
+                                        FROM pg_catalog.pg_inherits i \
+                                        JOIN tree t ON i.inhparent = t.oid \
+                                    ) \
+                                    SELECT a.attrelid::bigint, a.attnum, a.attname \
+                                    FROM pg_catalog.pg_attribute a \
+                                    JOIN tree t ON t.oid = a.attrelid \
+                                    WHERE a.attnum > 0 AND NOT a.attisdropped";
+                self.query_rows_text(desc_att_sql, &[SqlParam::Int(table_oid)], |_, cells| {
+                    if cells.len() >= 3 {
+                        let rel = decode_utf8(cells[0])?
+                            .parse::<i64>()
+                            .map_err(|_| "invalid partition rel oid".to_owned())?;
+                        let num = decode_utf8(cells[1])?
+                            .parse::<i16>()
+                            .map_err(|_| "invalid partition attnum".to_owned())?;
+                        let name = decode_utf8(cells[2])?;
+                        rel_attnames.insert((rel, num), name);
+                    }
+                    Ok(())
+                })?;
+            }
             let mut unique_sets: Vec<BTreeSet<String>> = Vec::new();
-            let idx_sql = "SELECT i.indkey::text, i.indnkeyatts \
-                           FROM pg_catalog.pg_index i \
-                           WHERE i.indrelid = $1::oid \
-                             AND i.indisunique \
-                             AND i.indisvalid \
-                             AND i.indisready \
-                             AND i.indimmediate \
-                             AND i.indpred IS NULL \
-                             AND i.indexprs IS NULL";
+            let idx_sql = if is_upsert {
+                "WITH RECURSIVE tree(oid) AS ( \
+                     SELECT $1::oid \
+                     UNION \
+                     SELECT i.inhrelid \
+                     FROM pg_catalog.pg_inherits i \
+                     JOIN tree t ON i.inhparent = t.oid \
+                 ) \
+                 SELECT i.indrelid::bigint, i.indkey::text, i.indnkeyatts, \
+                        i.indisvalid, i.indimmediate, \
+                        (i.indpred IS NOT NULL), (i.indexprs IS NOT NULL) \
+                 FROM pg_catalog.pg_index i \
+                 JOIN tree t ON t.oid = i.indrelid \
+                 WHERE i.indisunique AND i.indisready"
+            } else {
+                "SELECT i.indrelid::bigint, i.indkey::text, i.indnkeyatts, \
+                        i.indisvalid, i.indimmediate, \
+                        (i.indpred IS NOT NULL), (i.indexprs IS NOT NULL) \
+                 FROM pg_catalog.pg_index i \
+                 WHERE i.indrelid = $1::oid \
+                   AND i.indisunique AND i.indisvalid AND i.indisready"
+            };
             self.query_rows_text(idx_sql, &[SqlParam::Int(table_oid)], |_, cells| {
-                if cells.len() >= 2
-                    && let Some(raw) = cells[0]
-                    && let Some(raw_nkey) = cells[1]
+                if cells.len() >= 7
+                    && let Some(raw) = cells[1]
+                    && let Some(raw_nkey) = cells[2]
                 {
+                    let indrelid = decode_utf8(cells[0])?
+                        .parse::<i64>()
+                        .map_err(|_| "invalid pg_index.indrelid".to_owned())?;
                     let s = std::str::from_utf8(raw)
                         .map_err(|_| "invalid UTF-8 in pg_index.indkey".to_owned())?;
                     let nkey = std::str::from_utf8(raw_nkey)
                         .map_err(|_| "invalid UTF-8 in pg_index.indnkeyatts".to_owned())?
                         .parse::<usize>()
                         .map_err(|_| "invalid pg_index.indnkeyatts".to_owned())?;
+                    let is_valid = matches!(decode_utf8(cells[3])?.as_str(), "t" | "true");
+                    let immediate = matches!(decode_utf8(cells[4])?.as_str(), "t" | "true");
+                    let has_pred = matches!(decode_utf8(cells[5])?.as_str(), "t" | "true");
+                    let has_expr = matches!(decode_utf8(cells[6])?.as_str(), "t" | "true");
                     let mut cols = BTreeSet::new();
-                    let mut valid = nkey > 0;
+                    let mut valid_cols = nkey > 0;
                     let mut seen_toks = 0usize;
                     for tok in s.split_whitespace().take(nkey) {
                         seen_toks += 1;
                         let Ok(num) = tok.parse::<i16>() else {
-                            valid = false;
+                            valid_cols = false;
                             break;
                         };
                         if num <= 0 {
-                            valid = false;
+                            valid_cols = false;
                             break;
                         }
-                        if let Some(cname) = attnum_to_name.get(&num) {
+                        if let Some(cname) = rel_attnames.get(&(indrelid, num)) {
                             cols.insert(cname.clone());
                         } else {
-                            valid = false;
+                            valid_cols = false;
                             break;
                         }
                     }
-                    if valid && seen_toks == nkey && cols.len() == nkey {
-                        unique_sets.push(cols);
+                    let modelable = is_valid
+                        && immediate
+                        && !has_pred
+                        && !has_expr
+                        && valid_cols
+                        && seen_toks == nkey
+                        && cols.len() == nkey;
+                    if modelable {
+                        if is_upsert && !locked_sets.contains(&cols) {
+                            let names = cols.iter().cloned().collect::<Vec<_>>().join(", ");
+                            return Err(format!(
+                                "PostgreSQL db_upsert target '{table}' has unique constraint ({names}) absent from schema.lock"
+                            ));
+                        }
+                        if indrelid == table_oid {
+                            unique_sets.push(cols);
+                        }
+                    } else if is_upsert {
+                        return Err(format!(
+                            "PostgreSQL db_upsert target '{table}' has an unmodelled or invalid unique index absent from schema.lock"
+                        ));
                     }
                 }
                 Ok(())
@@ -221,7 +321,7 @@ impl PostgresClient {
                 }
             }
         }
-        Ok(())
+        Ok(identity)
     }
 
     pub fn introspect_tables(
@@ -360,13 +460,18 @@ impl PostgresClient {
         Ok(tables)
     }
 
-    fn resolve_table_oid_and_kind(&mut self, table: &str) -> Result<(i64, String), String> {
-        let mut found: Vec<(i64, String)> = Vec::new();
+    fn resolve_table_identity_and_kind(
+        &mut self,
+        table: &str,
+    ) -> Result<(PgTableIdentity, String), String> {
+        let cluster = self.cluster_id().clone();
+        let mut found: Vec<(i64, i64, String)> = Vec::new();
         match split_pg_table_ref(table) {
             (Some(schema), name) => {
-                let sql = "SELECT c.oid::bigint, c.relkind::text \
+                let sql = "SELECT d.oid::bigint, c.oid::bigint, c.relkind::text \
                            FROM pg_catalog.pg_class c \
                            JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace \
+                           JOIN pg_catalog.pg_database d ON d.datname = pg_catalog.current_database() \
                            WHERE n.nspname = $1 AND c.relname = $2 AND c.relkind IN ('r', 'p', 'v', 'm')";
                 self.query_rows_text(
                     sql,
@@ -375,43 +480,99 @@ impl PostgresClient {
                         SqlParam::Text(name.to_owned()),
                     ],
                     |_, cells| {
-                        if cells.len() >= 2 {
-                            let oid = decode_utf8(cells[0])?
+                        if cells.len() >= 3 {
+                            let db_oid = decode_utf8(cells[0])?
+                                .parse::<i64>()
+                                .map_err(|_| "invalid database oid integer".to_owned())?;
+                            let rel_oid = decode_utf8(cells[1])?
                                 .parse::<i64>()
                                 .map_err(|_| "invalid oid integer".to_owned())?;
-                            let relkind = decode_utf8(cells[1])?;
-                            found.push((oid, relkind));
+                            let relkind = decode_utf8(cells[2])?;
+                            found.push((db_oid, rel_oid, relkind));
                         }
                         Ok(())
                     },
                 )?;
             }
             (None, name) => {
-                let sql = "SELECT c.oid::bigint, c.relkind::text \
+                let sql = "SELECT d.oid::bigint, c.oid::bigint, c.relkind::text \
                            FROM pg_catalog.pg_class c \
+                           JOIN pg_catalog.pg_database d ON d.datname = pg_catalog.current_database() \
                            WHERE pg_catalog.pg_table_is_visible(c.oid) \
                              AND c.relname = $1 AND c.relkind IN ('r', 'p', 'v', 'm')";
                 self.query_rows_text(sql, &[SqlParam::Text(name.to_owned())], |_, cells| {
-                    if cells.len() >= 2 {
-                        let oid = decode_utf8(cells[0])?
+                    if cells.len() >= 3 {
+                        let db_oid = decode_utf8(cells[0])?
+                            .parse::<i64>()
+                            .map_err(|_| "invalid database oid integer".to_owned())?;
+                        let rel_oid = decode_utf8(cells[1])?
                             .parse::<i64>()
                             .map_err(|_| "invalid oid integer".to_owned())?;
-                        let relkind = decode_utf8(cells[1])?;
-                        found.push((oid, relkind));
+                        let relkind = decode_utf8(cells[2])?;
+                        found.push((db_oid, rel_oid, relkind));
                     }
                     Ok(())
                 })?;
             }
         }
-        match found.len() {
-            0 => Err(format!(
-                "PostgreSQL schema drift: table '{table}' does not exist"
-            )),
-            1 => Ok(found.remove(0)),
-            _ => Err(format!(
-                "PostgreSQL schema drift: ambiguous table '{table}' in search_path"
-            )),
-        }
+        let (db_oid, rel_oid, relkind) = match found.len() {
+            0 => {
+                return Err(format!(
+                    "PostgreSQL schema drift: table '{table}' does not exist"
+                ));
+            }
+            1 => found.remove(0),
+            _ => {
+                return Err(format!(
+                    "PostgreSQL schema drift: ambiguous table '{table}' in search_path"
+                ));
+            }
+        };
+        let mut covered_oids = BTreeSet::new();
+        covered_oids.insert(rel_oid);
+        let cov_sql = "WITH RECURSIVE edges(src, dst) AS ( \
+                           SELECT i.inhparent, i.inhrelid \
+                           FROM pg_catalog.pg_inherits i \
+                           UNION ALL \
+                           SELECT r.ev_class, d.refobjid \
+                           FROM pg_catalog.pg_rewrite r \
+                           JOIN pg_catalog.pg_depend d \
+                             ON d.classid = 'pg_catalog.pg_rewrite'::regclass \
+                            AND d.objid = r.oid \
+                            AND d.refclassid = 'pg_catalog.pg_class'::regclass \
+                            AND d.deptype = 'n' \
+                            AND d.refobjid <> r.ev_class \
+                           JOIN pg_catalog.pg_class rc \
+                             ON rc.oid = d.refobjid \
+                            AND rc.relkind IN ('r', 'p', 'v', 'm', 'f') \
+                           WHERE r.ev_type = '1' \
+                       ), \
+                       tree(oid) AS ( \
+                           SELECT $1::oid \
+                           UNION \
+                           SELECT e.dst \
+                           FROM edges e \
+                           JOIN tree t ON e.src = t.oid \
+                       ) \
+                       SELECT oid::bigint FROM tree";
+        self.query_rows_text(cov_sql, &[SqlParam::Int(rel_oid)], |_, cells| {
+            if let Some(cell) = cells.first() {
+                let oid = decode_utf8(*cell)?
+                    .parse::<i64>()
+                    .map_err(|_| "invalid covered relation oid".to_owned())?;
+                covered_oids.insert(oid);
+            }
+            Ok(())
+        })?;
+        Ok((
+            PgTableIdentity {
+                cluster,
+                db_oid,
+                rel_oid,
+                covered_oids,
+            },
+            relkind,
+        ))
     }
 }
 
