@@ -1,19 +1,17 @@
 #![forbid(unsafe_code)]
 mod common;
+#[path = "common/temp.rs"]
+mod temp;
 use common::repo_root;
 use std::{fs, path::PathBuf, process::Command};
+use temp::TempDir;
 
 fn compare(input: &str, check: &str, expected: &str) -> std::io::Result<()> {
     compare_modes(input, input, check, expected)
 }
 
 fn compare_modes(input: &str, fmt: &str, check: &str, expected: &str) -> std::io::Result<()> {
-    let dir = std::env::temp_dir().join(format!(
-        "dana-diff-{}-{:?}",
-        std::process::id(),
-        std::thread::current().id()
-    ));
-    fs::create_dir_all(&dir)?;
+    let dir = TempDir::new("diff")?;
     let path = dir.join("case.sexpr");
     fs::write(&path, input)?;
     let lean_bin = repo_root().join("formal/.lake/build/bin/danacore");
@@ -38,8 +36,6 @@ fn compare_modes(input: &str, fmt: &str, check: &str, expected: &str) -> std::io
             );
         }
     }
-    fs::remove_file(&path)?;
-    let _ = fs::remove_dir(&dir);
     Ok(())
 }
 
@@ -535,7 +531,6 @@ fn synthetic_mac_shuffle_and_release_binding() -> std::result::Result<(), Box<dy
     )
     .map_err(|_| "mac")?;
     let k = append(&mut r.program, Op::Shuffle(j)).map_err(|_| "shuffle")?;
-    let digest = approval::approval_digest(&r.program).map_err(|_| "digest")?;
     r.context.approvals = vec![
         (j, "pseudonymize".into(), tags.clone()),
         (k, "shuffle".into(), tags),
@@ -543,7 +538,6 @@ fn synthetic_mac_shuffle_and_release_binding() -> std::result::Result<(), Box<dy
     r.program.plans[j].0.fields[0].label.tags.clear();
     r.program.plans[k].0.fields[0].label.tags.clear();
     r.program.plans[k].0.order.tags.clear();
-    assert_eq!(approval::approval_digest(&r.program), Ok(digest));
     r.live.permutations.push((k, 1, vec![0]));
     r.live
         .macs
@@ -576,6 +570,8 @@ fn synthetic_mac_shuffle_and_release_binding() -> std::result::Result<(), Box<dy
     Ok(())
 }
 
+#[path = "differential_lean/arithmetic_union_release.rs"]
+mod arithmetic_union_release;
 #[path = "differential_lean/coverage.rs"]
 mod coverage;
 #[path = "differential_lean/gaps_ops.rs"]
@@ -584,12 +580,10 @@ mod gaps_ops;
 mod gaps_security;
 #[path = "differential_lean/grain_origins.rs"]
 mod grain_origins;
-#[path = "differential_lean/remediation_r1.rs"]
-mod remediation_r1;
-#[path = "differential_lean/slice1b.rs"]
-mod slice1b;
-#[path = "differential_lean/slice1c.rs"]
-mod slice1c;
+#[path = "differential_lean/release_and_authz.rs"]
+mod release_and_authz;
+#[path = "differential_lean/scalar_ops_and_parsing.rs"]
+mod scalar_ops_and_parsing;
 
 #[test]
 fn database_order_uses_first_declared_key() -> std::result::Result<(), Box<dyn std::error::Error>> {

@@ -2,8 +2,16 @@
 
 #[path = "vm_differential/cases.rs"]
 mod cases;
+#[path = "vm_differential/limit_cancellation.rs"]
+mod limit_cancellation;
+#[path = "common/parquet.rs"]
+mod parquet_test;
 #[path = "common/repo.rs"]
 mod repo;
+#[path = "vm_differential/streaming_joins.rs"]
+mod streaming_joins;
+#[path = "common/temp.rs"]
+pub(crate) mod temp;
 #[path = "vm_differential/windows.rs"]
 mod windows;
 
@@ -11,20 +19,18 @@ use dana_core::ir::*;
 use dana_core::oracle;
 use dana_exec::formats::StreamSinks;
 use dana_exec::formats::parquet::ParquetCompression;
-use dana_exec::formats::parquet::reader::{read_parquet_batches, stream_parquet_source};
+use dana_exec::formats::parquet::reader::stream_parquet_source;
 use dana_exec::formats::parquet::writer::ParquetWriter;
 use dana_exec::vm;
 use dana_exec::vm::batch::{BatchBuilder, ColumnBatch, batches_to_rows};
 use dana_exec::vm::optimize::optimize_parquet_read;
+use parquet_test::read_parquet_fields;
 use std::error::Error;
 use std::fs;
 use std::io::Cursor;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::result::Result;
-use std::sync::atomic::{AtomicU64, Ordering};
-
-static CASE_ID: AtomicU64 = AtomicU64::new(0);
 
 fn ensure_lean_bin() -> Result<PathBuf, Box<dyn Error>> {
     let p = repo::repo_root().join("formal/.lake/build/bin/danacore");
@@ -110,9 +116,7 @@ pub(crate) fn assert_three_way_outcome(
     lean_bin: &Path,
     req: &Request,
 ) -> Result<Option<(FailureStage, Code)>, Box<dyn Error>> {
-    let id = CASE_ID.fetch_add(1, Ordering::Relaxed);
-    let tmp_dir = std::env::temp_dir().join(format!("dana-vm-diff-{}-{id}", std::process::id()));
-    fs::create_dir_all(&tmp_dir)?;
+    let tmp_dir = temp::TempDir::new("vm-diff")?;
     let case_path = tmp_dir.join("case.sexpr");
     fs::write(&case_path, encode(req))?;
 
@@ -120,7 +124,7 @@ pub(crate) fn assert_three_way_outcome(
         .arg("eval")
         .arg(&case_path)
         .output()?;
-    let _ = fs::remove_dir_all(&tmp_dir);
+    drop(tmp_dir);
     let lean_stdout = String::from_utf8(lean_out.stdout)?;
 
     let o_res = oracle::eval(req.clone());
@@ -602,7 +606,7 @@ sink out_f = file(\"out.parquet\") from q
             &mut sinks,
         )?;
         let mut cur2 = Cursor::new(&buf);
-        full_b = read_parquet_batches(&mut cur2, &src_fields, None)?;
+        full_b = read_parquet_fields(&mut cur2, &src_fields)?;
     }
 
     let projected_all: Vec<_> = batches_to_rows(&full_b)

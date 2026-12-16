@@ -250,13 +250,7 @@ fn pilot_enrollment_report_e2e_zero_leaks() -> Result<(), String> {
     assert!(!root.join("reports/enrollment.parquet").exists());
 
     let mcp_cfg = McpConfig::new(ws.clone(), policy.clone(), Some(lock.clone()))?;
-    for tool in [
-        "check",
-        "explain",
-        "test",
-        "column_lineage",
-        "quarantine_stub",
-    ] {
+    for tool in ["check", "explain", "test", "column_lineage"] {
         let (txt, is_err) = mcp_call(&mcp_cfg, tool, "enrollment_report.dana")?;
         assert!(!is_err, "MCP {tool} failed: {txt}");
         assert_no_sentinels(&format!("enr-mcp-{tool}"), &txt, &sentinels);
@@ -276,10 +270,10 @@ fn pilot_enrollment_report_e2e_zero_leaks() -> Result<(), String> {
     assert_mode(&pq_path, 0o600)?;
 
     let mut meta_reader = BufReader::new(File::open(&pq_path).map_err(|e| e.to_string())?);
-    let pq_info = read_parquet_metadata(&mut meta_reader)?;
-    assert_eq!(pq_info.meta.num_rows, 3);
-    assert!(!pq_info.meta.row_groups.is_empty());
-    for rg in &pq_info.meta.row_groups {
+    let pq_meta = read_parquet_metadata(&mut meta_reader)?;
+    assert_eq!(pq_meta.num_rows, 3);
+    assert!(!pq_meta.row_groups.is_empty());
+    for rg in &pq_meta.row_groups {
         for col in &rg.columns {
             assert_eq!(
                 col.meta_data.as_ref().map(|m| m.codec),
@@ -398,13 +392,7 @@ fn pilot_expenses_e2e() -> Result<(), String> {
     assert!(dry_exp.contains(&expected_total));
     assert!(dry_exp.contains("constraint"));
 
-    for tool in [
-        "check",
-        "explain",
-        "test",
-        "column_lineage",
-        "quarantine_stub",
-    ] {
+    for tool in ["check", "explain", "test", "column_lineage"] {
         let (txt, is_err) = mcp_call(&mcp_cfg, tool, "expenses.dana")?;
         assert!(!is_err, "MCP expenses {tool} failed: {txt}");
         assert_no_host_paths(&format!("exp-mcp-{tool}"), &txt, &host_paths);

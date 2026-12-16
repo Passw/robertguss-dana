@@ -1,6 +1,6 @@
 # Dana Roadmap
 
-Current baseline: **`0.9.1-alpha`**. The code is always the source of truth; [GUARANTEE-LEDGER.md](GUARANTEE-LEDGER.md) tracks what the proofs, runtime, and tests actually cover today versus known gaps, and [CHARTER.md](CHARTER.md) defines product boundaries.
+Current baseline: **`0.9.2-alpha`**. The code is always the source of truth; [GUARANTEE-LEDGER.md](GUARANTEE-LEDGER.md) tracks what the proofs, runtime, and tests actually cover today versus known gaps, and [CHARTER.md](CHARTER.md) defines product boundaries.
 
 > **Execution rule:** Every phase below receives its own deep-dive `/plan`, adversarial review, and explicit human approval before implementation. No phase closes while required verification checks silently skip. All targets remain pre-1.0 (`0.x.y`) until external teams independently operate, upgrade, and recover real workflows without maintainer intervention.
 
@@ -24,14 +24,14 @@ Highest trust-impact fixes first.
   - Classified post-check runtime failures via canonical error codes with host-path scrubbing in `eval/phase5_outputs.py` (`T14` reproduced as `duplicate_key`).
   - Added `Makefile` `check-env` skip warnings (Linux + macOS Homebrew Postgres binaries and `pyarrow.parquet`, wired into `oracle`, `check-phase3`, `check-phase4`, `check-phase5`) and `check-all-strict` target.
 
-### Phase 1 (`0.9.2-alpha`) — Aggressive Pruning & Code Consolidation
+### Phase 1 (`0.9.2-alpha`) — Aggressive Pruning & Code Consolidation *(complete; cross-vendor review READY and human-approved)*
 Cut dead weight accumulated during Phase 1.5 and chronological slice delivery.
 
-- **Prune `eval/` (~5.7k LOC / ~1 MiB):** Stop bespoke free-route JSON-in-chat experiments. Delete committed `eval/results/` logs, the 11 single-use `eval/agent_*.py` runners, 3 hardcoded report parsers, 4 static-log `test_agent_*.py` CI gates, and the 7 rejected experimental flags in `eval/agent_session.py`. Keep only the reusable synthetic output grader and fixtures.
-- **Prune `dana-core` and `dana-exec` bloat:**
-  - Delete `crates/dana-core/src/discover/quarantine.rs`, dead `ir/approval.rs`, the duplicated AST walker in `frontend/params.rs`, unused `observer.rs`/`grain.rs` helpers, dead Parquet batch/pruning/duration plumbing (`read_parquet_batches`, `RowGroupPred`, `dana.duration_columns`), and unused SQLite `-DSQLITE_ENABLE_FTS5 -DSQLITE_ENABLE_RTREE` build flags.
-  - Route live `stdout` cell redaction (`crates/dana-exec/src/runtime/sinks.rs`) through `dana_core::oracle::observer` so one renderer governs all channels, and withhold untrusted-controlled table structure where specified.
-  - Reorganize the 18 chronological `slice1*`/`remediation_*` test files by domain with a single shared `TempDir` helper.
+- [x] **Prune `eval/` (-6.4k LOC / 46 files):** Deleted committed `eval/results/` logs (24 files), all 10 single-use `eval/agent_*.py` runners, `eval/agent_session.py`, `eval/chat_adapter.py`, `eval/heldout_free.py`, `eval/contract_filter.py`, the 3 hardcoded report parsers (`contract_report.py`, `destination_report.py`, `heldout_report.py`), and the 5 static-log `test_agent_*.py` CI gates (migrating their 4 unique live-module unit checks into `eval/phase5_guide_eval.py --unit-test`). Retained only the reusable synthetic output grader, fixtures, and Phase 4 review study scaffold (`12` files total).
+- [x] **Prune `dana-core` and `dana-exec` bloat:**
+  - Deleted `crates/dana-core/src/discover/quarantine.rs` (shrinking `dana mcp` from 7 to 6 tools), dead `ir/approval.rs`, the duplicated immutable AST walker in `frontend/params.rs`, `frontend/grain.rs::line_hint`, dead Parquet batch/pruning/duration plumbing (`read_parquet_batches`, `RowGroupPred`/`stats.rs`, `dana.duration_columns`, `ParquetCompression::from_codec`), and ~201 LOC of zero-caller runtime/codec helpers (retained SQLite `-DSQLITE_ENABLE_FTS5`, `-DSQLITE_ENABLE_RTREE`, and `-DSQLITE_ENABLE_MATH_FUNCTIONS` after compatibility testing confirmed existing SQLite views and trigger-maintained FTS5/RTree tables depend on them).
+  - Consolidated live operator `stdout` (`crates/dana-exec/src/runtime/sinks.rs`), strict `dry-run` canonical-sort buffering and untrusted destination-membership diff gating (`crates/dana-exec/src/runtime/dry_run.rs`), and `dry_run_render.rs` onto `dana_core::oracle::observer` (`table_visibility`, `StructurePolicy`, `observe_cell_bytes`, `observe_cell`), and enforced untrusted-structure withholding/canonical sorting in lockstep across Rust `agent = true` and `formal/DanaCore/Visibility.lean`.
+  - Reorganized all chronological `slice1*`/`remediation_*`/`phase1_*` test files across `dana-core` and `dana-exec` into domain suites (shrinking `dana-exec` from 29 to 17 domain test targets, eliminating verified duplicates in `phase1_workflows/interop_pg.rs`), and unified all test temporary directories (outside `EphemeralPostgres`'s cluster-scoped `Drop`) onto shared RAII `common/temp.rs`.
 
 ### Phase 2 (`0.10.0-alpha`) — Operational Core & Adapter Architecture
 Make regulated jobs genuinely operable and eliminate fragile NIH runtime maintenance.

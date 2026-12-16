@@ -29,6 +29,7 @@ use dana_core::ir::{
     Adapter, Code, Context, Destination, Grant, Payload, Program, Sink, Source, TagSet, Target,
     Trust, Value, Wire,
 };
+use dana_core::oracle::observer::{StructurePolicy, TableVisibility, table_visibility};
 use render::{
     HumanUpsertDiff, MAX_DIFF_SAMPLES, MAX_PREVIEW_ROWS, UpsertSample, render_human_sink_preview,
     render_sink_preview_bounded,
@@ -75,13 +76,6 @@ pub fn dry_run_source_with_config(bytes: &[u8], cfg: &RunConfig) -> Result<Strin
         cfg,
         PreviewMode::Strict,
     )
-}
-
-pub fn dry_run_bundle_with_config(
-    bundle: &SourceBundle,
-    cfg: &RunConfig,
-) -> Result<String, String> {
-    dry_run_bundle_with_preview(bundle, cfg, PreviewMode::Strict)
 }
 
 pub fn dry_run_bundle_with_preview(
@@ -284,10 +278,12 @@ fn is_public_upsert_diff_allowed(
     };
     has_allow_read_db(ctx, conn, table)
         && entry_lock.row.is_empty()
+        && entry_lock.row_trust == Trust::Trusted
         && entry_lock.order.is_empty()
         && entry_lock.columns.iter().all(|c| c.tags.is_empty())
         && sink.ty.1.fields.iter().all(|f| f.label.within(&empty))
         && sink.ty.1.membership.within(&empty)
+        && sink.ty.1.membership.trust == Trust::Trusted
         && sink.ty.1.order.within(&empty)
         && sink.ty.1.outcome.within(&empty)
 }
@@ -698,7 +694,10 @@ impl LiveHost for DryRunHost<'_> {
         let order_secret = sink.ty.1.order.tags.iter().any(|t| t == "secret");
         let membership_secret = sink.ty.1.membership.tags.iter().any(|t| t == "secret");
         let collect_all_for_sort = match self.preview {
-            PreviewMode::Strict => !sink.ty.1.order.within(&empty),
+            PreviewMode::Strict => {
+                table_visibility(&sink.ty.1, &empty, StructurePolicy::EnforceUntrusted)
+                    == TableVisibility::CanonicalSort
+            }
             PreviewMode::AllowPreview => order_secret && !membership_secret,
         };
         let collect_diff_batches = self.sink_diff_allowed[sink_idx];

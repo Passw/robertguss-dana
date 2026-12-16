@@ -2,6 +2,16 @@
 
 #[path = "codec_interop/external_parquet.rs"]
 mod external_parquet;
+#[path = "codec_interop/extra_columns.rs"]
+mod extra_columns;
+#[path = "codec_interop/parquet_encodings.rs"]
+mod parquet_encodings;
+#[path = "codec_interop/parquet_hardening.rs"]
+mod parquet_hardening;
+#[path = "common/parquet.rs"]
+pub(crate) mod parquet_test;
+#[path = "common/temp.rs"]
+pub(crate) mod temp;
 
 use dana_core::host::lock::{ColLock, DbEngine, EntryLock, NativeType};
 use dana_core::ir::{
@@ -14,45 +24,16 @@ use dana_exec::formats::compress::{CompressionKind, StreamDecoder, StreamEncoder
 use dana_exec::formats::csv::stream_csv_source;
 use dana_exec::formats::csv_write::{write_csv_batch, write_csv_header};
 use dana_exec::formats::parquet::ParquetCompression;
-use dana_exec::formats::parquet::reader::{
-    read_parquet_batches, read_parquet_metadata, stream_parquet_source,
-};
+use dana_exec::formats::parquet::reader::{read_parquet_metadata, stream_parquet_source};
 use dana_exec::formats::parquet::rle::{bit_width_for_max, decode_rle_hybrid, encode_rle_hybrid};
-use dana_exec::formats::parquet::stats::RowGroupPred;
 use dana_exec::formats::parquet::writer::ParquetWriter;
 use dana_exec::formats::{StreamSinks, parse_decimal_strict};
 use dana_exec::vm::batch::{BatchBuilder, ColumnBatch, DEFAULT_BATCH_SIZE, batches_to_rows};
 use std::error::Error;
 use std::fs;
 use std::io::{Read, Write};
-use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::atomic::{AtomicU64, Ordering};
-
-static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
-
-struct TempDirGuard(PathBuf);
-
-impl TempDirGuard {
-    fn create(prefix: &str) -> Result<Self, Box<dyn Error>> {
-        let id = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
-        let dir = std::env::temp_dir().join(format!("{prefix}-{}-{id}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir)?;
-        let canon = fs::canonicalize(&dir)?;
-        Ok(Self(canon))
-    }
-
-    fn path(&self) -> &Path {
-        &self.0
-    }
-}
-
-impl Drop for TempDirGuard {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-    }
-}
+use temp::TempDir;
 
 fn parse_dec(s: &str) -> Result<i128, Box<dyn Error>> {
     parse_decimal_strict(s).map_err(|c| format!("{c:?}").into())
@@ -138,7 +119,7 @@ fn make_col(name: &str, raw: &str, base: Base, nullable: bool) -> IrColumn {
 
 #[test]
 fn gzip_and_zstd_cli_roundtrip_and_csv_streaming() -> Result<(), Box<dyn Error>> {
-    let tmp = TempDirGuard::create("dana-codec-gz-zst")?;
+    let tmp = TempDir::new("dana-codec-gz-zst")?;
     let fields = vec![
         plain_field("id", Base::Int, false, Trust::Trusted),
         plain_field("note", Base::Text, true, Trust::Untrusted),
@@ -230,7 +211,7 @@ fn gzip_and_zstd_cli_roundtrip_and_csv_streaming() -> Result<(), Box<dyn Error>>
         ("csv.gz", CompressionKind::Gzip, "gzip"),
         ("csv.zst", CompressionKind::Zstd, "zstd"),
     ] {
-        let dana_path = tmp.path().join(format!("out.{ext}"));
+        let dana_path = tmp.join(format!("out.{ext}"));
         {
             let file = fs::File::create(&dana_path)?;
             let mut enc = StreamEncoder::new(file, kind)?;
@@ -242,10 +223,10 @@ fn gzip_and_zstd_cli_roundtrip_and_csv_streaming() -> Result<(), Box<dyn Error>>
         assert!(sys_out.status.success(), "{bin} -dc failed: {:?}", sys_out);
         assert_eq!(sys_out.stdout, plain_csv);
 
-        let cli_path = tmp.path().join(format!("cli.{ext}"));
+        let cli_path = tmp.join(format!("cli.{ext}"));
         let cli_enc = Command::new(bin).arg("-c").arg("-k").output();
         let _ = cli_enc;
-        let raw_path = tmp.path().join("raw.csv");
+        let raw_path = tmp.join("raw.csv");
         fs::write(&raw_path, &plain_csv)?;
         let sys_comp = Command::new(bin).arg("-c").arg(&raw_path).output()?;
         assert!(sys_comp.status.success(), "{bin} -c failed");
@@ -300,8 +281,8 @@ fn gzip_and_zstd_cli_roundtrip_and_csv_streaming() -> Result<(), Box<dyn Error>>
 
 #[test]
 fn sqlite_cli_lossless_lock_and_composite_upsert_interop() -> Result<(), Box<dyn Error>> {
-    let tmp = TempDirGuard::create("dana-codec-sqlite")?;
-    let db_path = tmp.path().join("test.sqlite");
+    let tmp = TempDir::new("dana-codec-sqlite")?;
+    let db_path = tmp.join("test.sqlite");
     let setup_sql = r#"
 CREATE TABLE items (
     dept TEXT NOT NULL,
@@ -510,7 +491,7 @@ INSERT INTO items VALUES
         Payload::Decimal(-2 * SCALE - 500_000_000_000_000_001)
     );
 
-    let bad_db = tmp.path().join("bad_numeric.sqlite");
+    let bad_db = tmp.join("bad_numeric.sqlite");
     let bad_init = Command::new("sqlite3")
         .arg(&bad_db)
         .arg("CREATE TABLE x (id INTEGER PRIMARY KEY NOT NULL, amt NUMERIC NOT NULL);")
@@ -689,7 +670,7 @@ fn build_all_nine_types_batch() -> (Vec<Field>, Vec<ColumnBatch>) {
 
 #[test]
 fn parquet_stats_pruning_projection_and_codec_interop() -> Result<(), Box<dyn Error>> {
-    let tmp = TempDirGuard::create("dana-codec-parquet")?;
+    let tmp = TempDir::new("dana-codec-parquet")?;
     let (fields, batches) = build_all_nine_types_batch();
 
     for codec in [
@@ -697,7 +678,7 @@ fn parquet_stats_pruning_projection_and_codec_interop() -> Result<(), Box<dyn Er
         ParquetCompression::Gzip,
         ParquetCompression::Zstd,
     ] {
-        let p = tmp.path().join(format!("dana_{codec:?}.parquet"));
+        let p = tmp.join(format!("dana_{codec:?}.parquet"));
         let file = fs::File::create(&p)?;
         let mut pw = ParquetWriter::new(file, fields.clone(), codec)?;
         pw.write_batch(&batches[0])?;
@@ -706,18 +687,11 @@ fn parquet_stats_pruning_projection_and_codec_interop() -> Result<(), Box<dyn Er
         pw.finish()?;
 
         let mut rf = fs::File::open(&p)?;
-        let info = read_parquet_metadata(&mut rf)?;
-        assert_eq!(info.meta.row_groups.len(), 2);
-        assert!(info.duration_cols.contains("c_dur"));
+        let meta = read_parquet_metadata(&mut rf)?;
+        assert_eq!(meta.row_groups.len(), 2);
 
-        let all_read = read_parquet_batches(&mut rf, &fields, None)?;
+        let all_read = parquet_test::read_parquet_fields(&mut rf, &fields)?;
         assert_eq!(batches_to_rows(&all_read), batches_to_rows(&batches));
-
-        let pred = RowGroupPred::Ge("c_int".into(), Payload::Int(50));
-        let pruned = read_parquet_batches(&mut rf, &fields, Some(&pred))?;
-        let pruned_rows = batches_to_rows(&pruned);
-        assert_eq!(pruned_rows.len(), 1);
-        assert_eq!(pruned_rows[0][0].1, Payload::Int(100));
 
         let src_cols: Vec<IrColumn> = fields
             .iter()
@@ -749,7 +723,7 @@ fn parquet_stats_pruning_projection_and_codec_interop() -> Result<(), Box<dyn Er
         assert_eq!(proj_rows, projected_all);
     }
 
-    external_parquet::verify_parquet_all_null_ne_and_projected_quarantine(tmp.path())?;
+    external_parquet::verify_parquet_all_null_ne_and_projected_quarantine(&tmp.path)?;
 
     let has_duckdb = Command::new("duckdb")
         .arg("--version")
@@ -762,10 +736,10 @@ fn parquet_stats_pruning_projection_and_codec_interop() -> Result<(), Box<dyn Er
         return Err("DANA_REQUIRE_PARQUET_INTEROP=1 requires both DuckDB and PyArrow".into());
     }
     if has_duckdb {
-        external_parquet::verify_duckdb_parquet_interop(tmp.path(), &fields)?;
+        external_parquet::verify_duckdb_parquet_interop(&tmp.path, &fields)?;
     }
     if has_pyarrow {
-        external_parquet::verify_pyarrow_parquet_interop(tmp.path(), &fields)?;
+        external_parquet::verify_pyarrow_parquet_interop(&tmp.path, &fields)?;
     }
     Ok(())
 }

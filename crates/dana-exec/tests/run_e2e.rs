@@ -1,7 +1,13 @@
 #![forbid(unsafe_code)]
 
+#[path = "run_e2e/operator_errors.rs"]
+mod operator_errors;
+#[path = "common/parquet.rs"]
+mod parquet_test;
 #[path = "run_e2e/regressions.rs"]
 mod regressions;
+#[path = "common/temp.rs"]
+pub(crate) mod temp;
 
 use dana_core::ir::sha256::hmac_sha256;
 use dana_core::ir::{
@@ -9,41 +15,16 @@ use dana_core::ir::{
 };
 use dana_exec::ffi::{SqliteConn, SqliteOpenMode, StepResult};
 use dana_exec::formats::compress::{CompressionKind, StreamDecoder};
-use dana_exec::formats::parquet::reader::read_parquet_batches;
+use parquet_test::read_parquet_fields;
 use std::error::Error;
 use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
-use std::sync::atomic::{AtomicU64, Ordering};
+pub(crate) use temp::TempDir;
 
 #[cfg(unix)]
 use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
-
-static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
-
-pub(crate) struct TempDir {
-    pub(crate) path: PathBuf,
-}
-
-impl TempDir {
-    pub(crate) fn new(tag: &str) -> Result<Self, Box<dyn Error>> {
-        let id = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
-        let dir =
-            std::env::temp_dir().join(format!("dana_run_e2e_{tag}_{}_{id}", std::process::id()));
-        fs::create_dir_all(&dir)?;
-        let dir = fs::canonicalize(&dir)?;
-        #[cfg(unix)]
-        fs::set_permissions(&dir, fs::Permissions::from_mode(0o700))?;
-        Ok(Self { path: dir })
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.path);
-    }
-}
 
 fn dana_bin() -> PathBuf {
     PathBuf::from(env!("CARGO_BIN_EXE_dana"))
@@ -208,7 +189,7 @@ fn expenses_e2e_csv_quarantine_sanitization_compress_and_observer_stdout()
         make_field("txt", Base::Text, false),
         make_field("n", Base::Int, false),
     ];
-    let batches = read_parquet_batches(&mut pf, &fields, None)?;
+    let batches = read_parquet_fields(&mut pf, &fields)?;
     let total_rows: usize = batches.iter().map(|b| b.len).sum();
     assert_eq!(total_rows, 6);
     Ok(())
@@ -347,7 +328,7 @@ fn protected_sqlite_to_parquet_export_gate_and_zero_leak_observer() -> Result<()
         make_field("credits", Base::Int, false),
         make_field("rank", Base::Int, false),
     ];
-    let batches = read_parquet_batches(&mut pf, &fields, None)?;
+    let batches = read_parquet_fields(&mut pf, &fields)?;
     assert_eq!(batches.len(), 1);
     assert_eq!(batches[0].len, 1);
     assert_eq!(

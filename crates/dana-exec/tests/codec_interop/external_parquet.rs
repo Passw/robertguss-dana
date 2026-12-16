@@ -1,13 +1,19 @@
 #![forbid(unsafe_code)]
 
+use crate::parquet_test::read_parquet_fields;
+use crate::temp::TempDir;
 use crate::{make_col, make_file_source, parse_dec, plain_field};
+use dana_core::host::lock::parse_lock;
+use dana_core::host::policy::parse_policy;
 use dana_core::ir::{Base, Field, Payload, ScalarTy, Trust};
 use dana_exec::formats::StreamSinks;
 use dana_exec::formats::parquet::ParquetCompression;
-use dana_exec::formats::parquet::reader::{read_parquet_batches, stream_parquet_source};
-use dana_exec::formats::parquet::stats::RowGroupPred;
+use dana_exec::formats::parquet::reader::stream_parquet_source;
 use dana_exec::formats::parquet::writer::ParquetWriter;
+use dana_exec::runtime::{RunConfig, run_with_config};
 use dana_exec::vm::batch::{BatchBuilder, ColumnBatch, batches_to_rows};
+use std::collections::BTreeMap;
+use std::env;
 use std::error::Error;
 use std::fs;
 use std::path::Path;
@@ -54,7 +60,7 @@ pub(crate) fn verify_duckdb_parquet_interop(
         let exp = Command::new("duckdb").args(["-c", &export_sql]).output()?;
         assert!(exp.status.success(), "duckdb export failed: {:?}", exp);
         let mut rf = fs::File::open(&duck_p)?;
-        let read_b = read_parquet_batches(&mut rf, fields, None)?;
+        let read_b = read_parquet_fields(&mut rf, fields)?;
         let rows = batches_to_rows(&read_b);
         assert_eq!(rows.len(), 2);
         assert_eq!(rows[0][0].1, Payload::Int(7));
@@ -87,7 +93,7 @@ pub(crate) fn verify_duckdb_parquet_interop(
         plain_field("c_txt", Base::Text, false, Trust::Untrusted),
         plain_field("c_date", Base::Date, true, Trust::Trusted),
     ];
-    let snappy_rows = batches_to_rows(&read_parquet_batches(&mut rf, &snappy_fields, None)?);
+    let snappy_rows = batches_to_rows(&read_parquet_fields(&mut rf, &snappy_fields)?);
     assert_eq!(snappy_rows.len(), 199);
     assert_eq!(snappy_rows[0][0].1, Payload::Int(1));
     assert_eq!(snappy_rows[0][1].1, Payload::Decimal(parse_dec("0.25")?));
@@ -105,7 +111,7 @@ pub(crate) fn verify_duckdb_parquet_interop(
     assert!(bp.status.success());
     let mut brf = fs::File::open(&brotli_p)?;
     let x_fields = vec![plain_field("x", Base::Int, false, Trust::Trusted)];
-    assert!(read_parquet_batches(&mut brf, &x_fields, None).is_err());
+    assert!(read_parquet_fields(&mut brf, &x_fields).is_err());
 
     let nested_p = dir.join("duck_nested.parquet");
     let nested_sql = format!(
@@ -119,7 +125,7 @@ pub(crate) fn verify_duckdb_parquet_interop(
         plain_field("id", Base::Int, false, Trust::Trusted),
         plain_field("s", Base::Text, false, Trust::Untrusted),
     ];
-    assert!(read_parquet_batches(&mut nrf, &nested_fields, None).is_err());
+    assert!(read_parquet_fields(&mut nrf, &nested_fields).is_err());
     let mut ignore_src = make_file_source(
         "nested_ignore",
         "duck_nested.parquet",
@@ -160,42 +166,10 @@ pub(crate) fn verify_duckdb_parquet_interop(
         plain_field("amt", Base::Decimal, false, Trust::Trusted),
         plain_field("flt", Base::Float, false, Trust::Trusted),
     ];
-    let pred_hit = dana_exec::formats::parquet::stats::RowGroupPred::And(
-        Box::new(dana_exec::formats::parquet::stats::RowGroupPred::Ge(
-            "amt".into(),
-            Payload::Decimal(parse_dec("20.0")?),
-        )),
-        Box::new(dana_exec::formats::parquet::stats::RowGroupPred::And(
-            Box::new(dana_exec::formats::parquet::stats::RowGroupPred::Eq(
-                "k".into(),
-                Payload::Int(1),
-            )),
-            Box::new(dana_exec::formats::parquet::stats::RowGroupPred::Ge(
-                "flt".into(),
-                Payload::Float(1.0f64.to_bits()),
-            )),
-        )),
-    );
     let mut drf = fs::File::open(&dec64_p)?;
-    let hit_rows = batches_to_rows(&read_parquet_batches(
-        &mut drf,
-        &dec64_fields,
-        Some(&pred_hit),
-    )?);
-    assert_eq!(hit_rows.len(), 1);
-    assert_eq!(hit_rows[0][1].1, Payload::Decimal(parse_dec("25.5")?));
-
-    let pred_miss = dana_exec::formats::parquet::stats::RowGroupPred::Gt(
-        "amt".into(),
-        Payload::Decimal(parse_dec("30.0")?),
-    );
-    let mut drf2 = fs::File::open(&dec64_p)?;
-    let miss_rows = batches_to_rows(&read_parquet_batches(
-        &mut drf2,
-        &dec64_fields,
-        Some(&pred_miss),
-    )?);
-    assert!(miss_rows.is_empty());
+    let dec64_rows = batches_to_rows(&read_parquet_fields(&mut drf, &dec64_fields)?);
+    assert_eq!(dec64_rows.len(), 1);
+    assert_eq!(dec64_rows[0][1].1, Payload::Decimal(parse_dec("25.5")?));
     Ok(())
 }
 
@@ -267,7 +241,7 @@ pq.write_table(tbl_dec, sys.argv[1] + '/py_dec_stats.parquet', compression='ZSTD
         "py_SNAPPY.parquet",
     ] {
         let mut rf = fs::File::open(dir.join(fname))?;
-        let read_b = read_parquet_batches(&mut rf, fields, None)?;
+        let read_b = read_parquet_fields(&mut rf, fields)?;
         let rows = batches_to_rows(&read_b);
         assert_eq!(rows.len(), 2);
         assert_eq!(rows[0][0].1, Payload::Int(7));
@@ -290,7 +264,7 @@ pq.write_table(tbl_dec, sys.argv[1] + '/py_dec_stats.parquet', compression='ZSTD
         plain_field("dec", Base::Decimal, false, Trust::Trusted),
     ];
     let mut drf_delta = fs::File::open(dir.join("py_delta_snappy_v2.parquet"))?;
-    let delta_rows = batches_to_rows(&read_parquet_batches(&mut drf_delta, &delta_fields, None)?);
+    let delta_rows = batches_to_rows(&read_parquet_fields(&mut drf_delta, &delta_fields)?);
     assert_eq!(delta_rows.len(), 160);
     assert_eq!(delta_rows[0][0].1, Payload::Int(-50));
     assert_eq!(delta_rows[0][1].1, Payload::Int(10_000_000_000));
@@ -310,31 +284,17 @@ pq.write_table(tbl_dec, sys.argv[1] + '/py_dec_stats.parquet', compression='ZSTD
 
     let mut brf = fs::File::open(dir.join("py_BROTLI.parquet"))?;
     let x_fields = vec![plain_field("x", Base::Int, false, Trust::Trusted)];
-    assert!(read_parquet_batches(&mut brf, &x_fields, None).is_err());
+    assert!(read_parquet_fields(&mut brf, &x_fields).is_err());
 
     let dec_fields = vec![
         plain_field("k", Base::Int, false, Trust::Trusted),
         plain_field("amt", Base::Decimal, false, Trust::Trusted),
         plain_field("flt", Base::Float, false, Trust::Trusted),
     ];
-    let pred_hit = RowGroupPred::Ge("amt".into(), Payload::Decimal(parse_dec("20.0")?));
     let mut drf = fs::File::open(dir.join("py_dec_stats.parquet"))?;
-    let hit_rows = batches_to_rows(&read_parquet_batches(
-        &mut drf,
-        &dec_fields,
-        Some(&pred_hit),
-    )?);
-    assert_eq!(hit_rows.len(), 1);
-    assert_eq!(hit_rows[0][1].1, Payload::Decimal(parse_dec("25.5")?));
-
-    let pred_miss = RowGroupPred::Gt("amt".into(), Payload::Decimal(parse_dec("30.0")?));
-    let mut drf2 = fs::File::open(dir.join("py_dec_stats.parquet"))?;
-    let miss_rows = batches_to_rows(&read_parquet_batches(
-        &mut drf2,
-        &dec_fields,
-        Some(&pred_miss),
-    )?);
-    assert!(miss_rows.is_empty());
+    let dec_rows = batches_to_rows(&read_parquet_fields(&mut drf, &dec_fields)?);
+    assert_eq!(dec_rows.len(), 1);
+    assert_eq!(dec_rows[0][1].1, Payload::Decimal(parse_dec("25.5")?));
     Ok(())
 }
 
@@ -367,12 +327,11 @@ pub(crate) fn verify_parquet_all_null_ne_and_projected_quarantine(
     }
 
     let mut rf = fs::File::open(&path)?;
-    let ne_pred = RowGroupPred::Ne("req_txt".into(), Payload::Text("keep".into()));
-    let ne_batches = read_parquet_batches(&mut rf, &file_fields, Some(&ne_pred))?;
-    let ne_rows = batches_to_rows(&ne_batches);
-    assert_eq!(ne_rows.len(), 2);
-    assert_eq!(ne_rows[0][0].1, Payload::Int(1));
-    assert_eq!(ne_rows[1][0].1, Payload::None);
+    let all_rows = batches_to_rows(&read_parquet_fields(&mut rf, &file_fields)?);
+    assert_eq!(all_rows.len(), 3);
+    assert_eq!(all_rows[0][0].1, Payload::Int(1));
+    assert_eq!(all_rows[1][0].1, Payload::None);
+    assert_eq!(all_rows[2][0].1, Payload::Int(2));
 
     let strict_src = make_file_source(
         "strict_p",
@@ -406,9 +365,7 @@ pub(crate) fn verify_parquet_all_null_ne_and_projected_quarantine(
 
 #[test]
 fn parquet_projection_rejects_unprojected_nan_value() -> Result<(), Box<dyn Error>> {
-    let dir = std::env::temp_dir().join(format!("dana-parq-nan-{}", std::process::id()));
-    let _ = fs::remove_dir_all(&dir);
-    fs::create_dir_all(&dir)?;
+    let dir = TempDir::new("parq-nan")?;
 
     let fields = vec![
         plain_field("id", Base::Int, false, Trust::Trusted),
@@ -472,6 +429,94 @@ fn parquet_projection_rejects_unprojected_nan_value() -> Result<(), Box<dyn Erro
     assert!(ok_proj.is_empty());
     assert!(bad_proj.is_empty());
 
-    let _ = fs::remove_dir_all(&dir);
+    Ok(())
+}
+
+fn run_parquet_ignore_job(
+    dir: &Path,
+    filename: &str,
+    text_col: &str,
+) -> Result<String, Box<dyn Error>> {
+    let lock = parse_lock(
+        format!(
+            "file \"{filename}\" {{\n  row []\n  order []\n  id: bigint []\n  {text_col}: text [trusted]\n  key(.id)\n}}\n"
+        )
+        .as_bytes(),
+    )?;
+    let policy = parse_policy(format!("allow read file \"{filename}\" []\n").as_bytes())?;
+    let job = dir.join(format!("job_{filename}.dana"));
+    fs::write(
+        &job,
+        format!(
+            "schema Ev {{\n  id: Int\n  {text_col}: Text\n  key(.id)\n}}\n\
+             source ev = file(\"{filename}\", extra_columns: ignore) as Ev\n\
+             pipeline p = ev.ok |> summarize(n: count(), total_id: sum(.id))\n\
+             sink out = stdout from p\n"
+        ),
+    )?;
+    let cfg = RunConfig {
+        file: job,
+        policy,
+        lock: Some(lock),
+        root: Some(dir.to_path_buf()),
+        db_bindings: BTreeMap::new(),
+        secret_files: BTreeMap::new(),
+        params: BTreeMap::new(),
+        allow_export: false,
+        parquet_compression: ParquetCompression::Zstd,
+    };
+    Ok(run_with_config(&cfg)?)
+}
+
+#[test]
+fn external_snappy_delta_extra_columns_ignore() -> Result<(), Box<dyn Error>> {
+    let dir = TempDir::new("ext_snappy_delta")?;
+    fs::write(
+        dir.join("synth_snappy_delta.parquet"),
+        crate::parquet_encodings::build_synthetic_snappy_delta_nested_parquet(),
+    )?;
+    let synth_out = run_parquet_ignore_job(&dir, "synth_snappy_delta.parquet", "label")?;
+    assert!(synth_out.contains("3,60"), "{synth_out}");
+
+    let required = env::var("DANA_REQUIRE_PARQUET_INTEROP").as_deref() == Ok("1");
+    let has_duckdb = Command::new("duckdb")
+        .arg("--version")
+        .output()
+        .is_ok_and(|o| o.status.success());
+    if !(has_duckdb && has_pyarrow()) {
+        if required {
+            return Err("DANA_REQUIRE_PARQUET_INTEROP=1 requires both DuckDB and PyArrow".into());
+        }
+        return Ok(());
+    }
+
+    let duck_path = dir.join("duck_snappy_v2.parquet");
+    let duck_sql = format!(
+        "COPY (SELECT i::BIGINT AS id, ('dept_' || (i % 3)::VARCHAR) AS dept, {{'k': i, 'tag': 'x'}} AS extra_meta FROM range(1, 101) t(i)) TO '{}' (FORMAT PARQUET, COMPRESSION 'SNAPPY', PARQUET_VERSION V2);",
+        duck_path.to_str().ok_or("utf8")?
+    );
+    let dp = Command::new("duckdb").args(["-c", &duck_sql]).output()?;
+    assert!(dp.status.success(), "duckdb export failed: {dp:?}");
+    let duck_out = run_parquet_ignore_job(&dir, "duck_snappy_v2.parquet", "dept")?;
+    assert!(duck_out.contains("100,5050"), "{duck_out}");
+
+    let pa_path = dir.join("pyarrow_snappy_delta.parquet");
+    let py_script = format!(
+        "import pyarrow as pa, pyarrow.parquet as pq\n\
+         t = pa.table({{'id': pa.array(list(range(1, 51)), type=pa.int64()), \
+         'dept': pa.array(['dept_' + str(i % 4) for i in range(1, 51)], type=pa.string()), \
+         'extra_nested': pa.array([{{'a': i, 'b': 'y'}} for i in range(1, 51)])}})\n\
+         pq.write_table(t, r'{}', compression='snappy', version='2.6', \
+         use_dictionary=False, column_encoding={{'id': 'DELTA_BINARY_PACKED', 'dept': 'DELTA_BYTE_ARRAY'}})\n",
+        pa_path.to_str().ok_or("utf8")?
+    );
+    let pp = Command::new("python3").args(["-c", &py_script]).output()?;
+    assert!(
+        pp.status.success(),
+        "pyarrow export failed: {}",
+        String::from_utf8_lossy(&pp.stderr)
+    );
+    let pa_out = run_parquet_ignore_job(&dir, "pyarrow_snappy_delta.parquet", "dept")?;
+    assert!(pa_out.contains("50,1275"), "{pa_out}");
     Ok(())
 }
