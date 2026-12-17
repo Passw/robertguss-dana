@@ -95,9 +95,9 @@ allow export file \"private/notes.csv\" [pii, ferpa, financial]\n";
 
     let full_policy_txt = format!(
         "{base_policy_txt}\
-allow release \"{digest}\" \"suppression\" coarser [month] [pii, ferpa, financial]\n\
-allow release \"{digest}\" \"shuffle\" [pii, ferpa, financial]\n\
-allow release \"{digest}\" \"pseudonymize\" [pii]\n"
+allow release \"{digest}\" sink published plan 3 \"suppression\" coarser [month] [pii, ferpa, financial]\n\
+allow release \"{digest}\" sink published plan 4 \"shuffle\" [pii, ferpa, financial]\n\
+allow release \"{digest}\" sink linked_notes plan 7 \"pseudonymize\" [pii]\n"
     );
     let full_policy = parse_policy(full_policy_txt.as_bytes()).map_err(|e| e.to_string())?;
     let checked = check_source(dana_src.as_bytes(), &full_policy, Some(&lock))
@@ -192,6 +192,14 @@ allow release \"{digest}\" \"pseudonymize\" [pii]\n"
         "888.00",
     ];
 
+    let ledger_dir = dir.path().join("release_ledger");
+    fs::create_dir_all(&ledger_dir).map_err(|e| e.to_string())?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&ledger_dir, fs::Permissions::from_mode(0o700))
+            .map_err(|e| e.to_string())?;
+    }
     let cfg = RunConfig {
         file: dana_path,
         policy: full_policy.clone(),
@@ -202,6 +210,10 @@ allow release \"{digest}\" \"pseudonymize\" [pii]\n"
         params: BTreeMap::new(),
         allow_export: true,
         parquet_compression: ParquetCompression::Zstd,
+        durability: dana_exec::runtime::DurabilityConfig {
+            ledger: Some(ledger_dir.join("dana.ledger")),
+            ..Default::default()
+        },
     };
 
     let dry_cfg = RunConfig {
@@ -252,13 +264,12 @@ allow release \"{digest}\" \"pseudonymize\" [pii]\n"
     let monthly_csv =
         fs::read_to_string(root.join("public/monthly.csv")).map_err(|e| e.to_string())?;
     let monthly_lines: Vec<&str> = monthly_csv.lines().collect();
-    assert_eq!(monthly_lines.len(), 3);
+    assert_eq!(monthly_lines.len(), 2);
     assert_eq!(monthly_lines[0], "month,people,total_aid");
     let monthly_rows: BTreeSet<&str> = monthly_lines[1..].iter().copied().collect();
-    let expected_monthly: BTreeSet<&str> = ["2026-01-01,5,500.0", "2026-04-01,5,750.0"]
-        .into_iter()
-        .collect();
+    let expected_monthly: BTreeSet<&str> = ["2026-04-01,5,750.0"].into_iter().collect();
     assert_eq!(monthly_rows, expected_monthly);
+    assert!(!monthly_csv.contains("2026-01-01"));
     assert!(!monthly_csv.contains("2026-02-01"));
     assert!(!monthly_csv.contains("2026-03-01"));
     assert!(!monthly_csv.contains("999"));

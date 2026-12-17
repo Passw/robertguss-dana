@@ -5,7 +5,7 @@ use crate::db::postgres::upsert::PostgresUpsertTx;
 use crate::db::sqlite::SqliteUpsertTx;
 use crate::formats::compress::{CompressionKind, StreamEncoder};
 use crate::formats::csv_write::{push_csv_field, write_csv_batch, write_csv_header};
-use crate::formats::fs_safe::HostFs;
+use crate::formats::fs_safe::{HostFs, require_owner_only};
 use crate::formats::json_io::{write_json_array_batch, write_jsonl_batch};
 use crate::formats::parquet::ParquetCompression;
 use crate::formats::parquet::writer::ParquetWriter;
@@ -13,6 +13,7 @@ use crate::formats::{
     ExactKeySet, FileFormat, detect_file_format, format_date_iso, format_decimal_canonical,
     format_duration_iso, format_float_canonical, format_timestamp_iso,
 };
+use crate::runtime::versions::sha256_file_nofollow;
 use crate::vm::LiveSinkWriter;
 use crate::vm::batch::{Column, ColumnBatch, ColumnData};
 use crate::vm::stream::VmError;
@@ -28,9 +29,6 @@ use std::fs::{self, File};
 use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
-
-#[cfg(unix)]
-use std::os::unix::fs::MetadataExt;
 
 pub enum CommittedEffect {
     File {
@@ -52,6 +50,7 @@ pub enum CommittedEffect {
         text: String,
         withheld: bool,
     },
+    Skipped,
 }
 
 pub struct PendingCommits {
@@ -96,13 +95,33 @@ impl PendingCommits {
         }
     }
 
-    pub fn commit_all(
+    pub fn staged_file_digests(&self) -> Result<Vec<Option<String>>, String> {
+        let mut out = Vec::with_capacity(self.effects.len());
+        for maybe_eff in &self.effects {
+            let digest = match maybe_eff {
+                Some(CommittedEffect::File { tmp_path, .. }) => {
+                    Some(sha256_file_nofollow(tmp_path)?.0)
+                }
+                _ => None,
+            };
+            out.push(digest);
+        }
+        Ok(out)
+    }
+
+    pub fn commit_all_with_hook<F>(
         mut self,
         sink_names: &[String],
         requires_export: bool,
-    ) -> Result<String, CommitFailure> {
+        mut stdout_writer: Option<&mut dyn Write>,
+        mut on_sink_committed: F,
+    ) -> Result<String, CommitFailure>
+    where
+        F: FnMut(usize) -> Result<(), String>,
+    {
         let mut out = String::new();
         let mut has_visible_stdout = false;
+        let mut deferred_stdout: Vec<(usize, String, bool)> = Vec::new();
         let effects = std::mem::take(&mut self.effects);
         for (idx, maybe_eff) in effects.into_iter().enumerate() {
             let sink = sink_names.get(idx).cloned();
@@ -165,11 +184,35 @@ impl PendingCommits {
                     }
                 }
                 CommittedEffect::Stdout { text, withheld } => {
-                    if !withheld {
-                        has_visible_stdout = true;
-                        out.push_str(&text);
-                    }
+                    deferred_stdout.push((idx, text, withheld));
+                    continue;
                 }
+                CommittedEffect::Skipped => continue,
+            }
+            if let Err(e) = on_sink_committed(idx) {
+                self.rollback_and_cleanup();
+                return Err(CommitFailure { sink, detail: e });
+            }
+        }
+        for (idx, text, withheld) in deferred_stdout {
+            let sink = sink_names.get(idx).cloned();
+            if !withheld {
+                has_visible_stdout = true;
+                if let Some(w) = stdout_writer.as_deref_mut() {
+                    if let Err(e) = w.write_all(text.as_bytes()).and_then(|_| w.flush()) {
+                        self.rollback_and_cleanup();
+                        return Err(CommitFailure {
+                            sink,
+                            detail: format!("stdout write error: {e}"),
+                        });
+                    }
+                } else {
+                    out.push_str(&text);
+                }
+            }
+            if let Err(e) = on_sink_committed(idx) {
+                self.rollback_and_cleanup();
+                return Err(CommitFailure { sink, detail: e });
             }
         }
         self.committed = true;
@@ -201,7 +244,7 @@ fn commit_file_atomic(tmp_path: &Path, final_path: &Path, private: bool) -> Resu
         return Err(format!("staged file '{}' invalid", tmp_path.display()));
     }
     if private {
-        verify_owner_only_meta(&meta, tmp_path)?;
+        require_owner_only(&meta, tmp_path, "private staged file")?;
     }
     fs::rename(tmp_path, final_path).map_err(|e| {
         format!(
@@ -210,24 +253,6 @@ fn commit_file_atomic(tmp_path: &Path, final_path: &Path, private: bool) -> Resu
             final_path.display()
         )
     })
-}
-
-#[cfg(unix)]
-fn verify_owner_only_meta(meta: &fs::Metadata, path: &Path) -> Result<(), String> {
-    let mode = meta.mode() & 0o777;
-    if (mode & 0o077) != 0 {
-        return Err(format!(
-            "private file '{}' has insecure mode {:04o}",
-            path.display(),
-            mode
-        ));
-    }
-    Ok(())
-}
-
-#[cfg(not(unix))]
-fn verify_owner_only_meta(_meta: &fs::Metadata, _path: &Path) -> Result<(), String> {
-    Ok(())
 }
 
 enum FileEncoderState {
@@ -279,6 +304,7 @@ enum SinkTargetWriter {
         rows_buf: Vec<String>,
         buf: String,
     },
+    Skipped,
 }
 
 pub struct RuntimeSinkWriter {
@@ -292,6 +318,7 @@ pub struct SinkOpenCtx<'a> {
     pub parquet_compression: ParquetCompression,
     pub withhold_stdout: bool,
     pub defer_sqlite_write: bool,
+    pub skip_sink: bool,
     pub pending: Rc<RefCell<PendingCommits>>,
 }
 
@@ -302,6 +329,13 @@ impl RuntimeSinkWriter {
         db_resolved: Option<(&DbBinding, &EntryLock)>,
         ctx: &SinkOpenCtx<'_>,
     ) -> Result<Self, VmError> {
+        if ctx.skip_sink {
+            return Ok(Self {
+                sink_idx,
+                pending: Rc::clone(&ctx.pending),
+                inner: SinkTargetWriter::Skipped,
+            });
+        }
         let fields = sink.ty.1.fields.clone();
         let inner = match &sink.ty.0 {
             Destination::Stdout => open_stdout_writer(sink, fields, ctx.withhold_stdout),
@@ -579,6 +613,7 @@ impl LiveSinkWriter for RuntimeSinkWriter {
                 }
                 Ok(())
             }
+            SinkTargetWriter::Skipped => Ok(()),
         }
     }
 
@@ -658,6 +693,7 @@ impl LiveSinkWriter for RuntimeSinkWriter {
                     }
                 }
             }
+            SinkTargetWriter::Skipped => CommittedEffect::Skipped,
         };
         self.pending.borrow_mut().set_effect(self.sink_idx, eff);
         Ok(())

@@ -11,9 +11,9 @@ use dana_exec::db::postgres::codec::{
     decode_pg_binary, decode_pg_text, encode_pg_param, is_canonical_lowercase_uuid, oid,
 };
 use dana_exec::db::postgres::upsert::PostgresUpsertTx;
+use dana_exec::db::sqlite::{SqliteConn, SqliteOpenMode};
 use dana_exec::db::sqlite::{SqliteUpsertTx, verify_sqlite_table_lock};
 use dana_exec::db::{SqlParam, parse_postgres_uri};
-use dana_exec::ffi::{SqliteConn, SqliteOpenMode, StepResult};
 use dana_exec::formats::parquet::ParquetCompression;
 use dana_exec::plan::analyze_program;
 use dana_exec::runtime::dry_run::dry_run_with_config;
@@ -158,6 +158,7 @@ sink write_ok = db_upsert(App, "dst_ok", key: .id, allows: []) from p_wide
         params: BTreeMap::new(),
         allow_export: false,
         parquet_compression: ParquetCompression::Zstd,
+        durability: Default::default(),
     };
     let pushed = run_with_config_opts(&cfg, true)?;
     let vm = run_with_config_opts(&cfg, false)?;
@@ -187,22 +188,37 @@ sink out_view = stdout from p_view
 
     let mut stmt =
         conn.prepare("SELECT id, name, opt_col, def_col, doubled FROM dst_ok ORDER BY id")?;
-    assert_eq!(stmt.step()?, StepResult::Row);
-    assert_eq!(stmt.column_int64(0), 2);
-    assert_eq!(stmt.column_text(1)?, "beta");
-    assert_eq!(stmt.column_text(3)?, "seed");
-    assert_eq!(stmt.column_int64(4), 4);
-    assert_eq!(stmt.step()?, StepResult::Row);
-    assert_eq!(stmt.column_int64(0), 3);
-    assert_eq!(stmt.column_int64(4), 6);
+    {
+        let mut rows = stmt.query();
+        let r1 = rows.next_row()?.ok_or("expected row 1")?;
+        assert_eq!(r1.column_int64(0), 2);
+        assert_eq!(r1.column_text(1)?, "beta");
+        assert_eq!(r1.column_text(3)?, "seed");
+        assert_eq!(r1.column_int64(4), 4);
+        let r2 = rows.next_row()?.ok_or("expected row 2")?;
+        assert_eq!(r2.column_int64(0), 3);
+        assert_eq!(r2.column_int64(4), 6);
+    }
     let mut fts_stmt =
         conn.prepare("SELECT COUNT(*) FROM dst_ok_fts WHERE dst_ok_fts MATCH 'beta'")?;
-    assert_eq!(fts_stmt.step()?, StepResult::Row);
-    assert!(fts_stmt.column_int64(0) >= 1);
+    assert!(
+        fts_stmt
+            .query()
+            .next_row()?
+            .ok_or("fts row")?
+            .column_int64(0)
+            >= 1
+    );
     let mut rt_stmt =
         conn.prepare("SELECT COUNT(*) FROM dst_ok_rtree WHERE min_x <= 3 AND max_x >= 3")?;
-    assert_eq!(rt_stmt.step()?, StepResult::Row);
-    assert_eq!(rt_stmt.column_int64(0), 1);
+    assert_eq!(
+        rt_stmt
+            .query()
+            .next_row()?
+            .ok_or("rtree row")?
+            .column_int64(0),
+        1
+    );
 
     let dst_fields = vec![
         plain_field("id", Base::Int, false, Trust::Trusted),
@@ -239,6 +255,7 @@ sink bad = db_upsert(App, "dst_missing_req", key: .id, allows: []) from wide
         params: BTreeMap::new(),
         allow_export: false,
         parquet_compression: ParquetCompression::Zstd,
+        durability: Default::default(),
     };
     let dry_req_err = dry_run_with_config(&req_cfg)
         .err()
@@ -299,6 +316,7 @@ sink bad = db_upsert(App, "active_items", key: .id, allows: []) from wide
         params: BTreeMap::new(),
         allow_export: false,
         parquet_compression: ParquetCompression::Zstd,
+        durability: Default::default(),
     };
     let dry_view_err = dry_run_with_config(&view_cfg)
         .err()
@@ -694,6 +712,7 @@ fn postgres_live_views_partial_lock_uuid_and_naive_timestamp() -> Result<(), Box
         params: BTreeMap::new(),
         allow_export: false,
         parquet_compression: ParquetCompression::Zstd,
+        durability: Default::default(),
     };
     let pushed = run_with_config_opts(&cfg, true)?;
     let vm = run_with_config_opts(&cfg, false)?;

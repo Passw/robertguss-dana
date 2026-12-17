@@ -3,13 +3,45 @@ use super::{
     HostError, Scanner, has_no_controls, is_ident, is_supported_file_path, is_valid_digest_hex,
     validate_source_utf8,
 };
-use crate::ir::{Grant, Target};
+use crate::ir::{Grant, Target, quote};
 use std::collections::{BTreeMap, BTreeSet};
+
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum ReleaseTarget {
+    SinkPlan { sink: String, plan: usize },
+    UnattachedPlan(usize),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct ReleaseKey {
+    pub digest: String,
+    pub target: ReleaseTarget,
+    pub reason: String,
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ReleaseGrant {
     pub coarser: BTreeSet<String>,
     pub tags: BTreeSet<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum BudgetTarget {
+    Target(Target),
+    Stdout,
+}
+
+impl BudgetTarget {
+    #[must_use]
+    pub fn canonical_key(&self) -> String {
+        match self {
+            Self::Target(Target::File(path)) => format!("file:{}", quote(path)),
+            Self::Target(Target::Db(conn, table)) => {
+                format!("db:{}:{}", quote(conn), quote(table))
+            }
+            Self::Stdout => "stdout".to_owned(),
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -20,7 +52,8 @@ pub struct Policy {
     pub write: BTreeMap<Target, BTreeSet<String>>,
     pub export: BTreeMap<Target, BTreeSet<String>>,
     pub secrets: BTreeSet<String>,
-    pub releases: BTreeMap<(String, String), ReleaseGrant>,
+    pub releases: BTreeMap<ReleaseKey, ReleaseGrant>,
+    pub release_budgets: BTreeMap<BudgetTarget, usize>,
 }
 
 impl Default for Policy {
@@ -33,6 +66,7 @@ impl Default for Policy {
             export: BTreeMap::new(),
             secrets: BTreeSet::new(),
             releases: BTreeMap::new(),
+            release_budgets: BTreeMap::new(),
         }
     }
 }
@@ -96,6 +130,12 @@ pub fn intersect_policies(policies: &[Policy]) -> Policy {
                 ))
             })
             .collect();
+        for (target, &limit) in &p.release_budgets {
+            acc.release_budgets
+                .entry(target.clone())
+                .and_modify(|cur| *cur = (*cur).min(limit))
+                .or_insert(limit);
+        }
     }
     acc
 }
@@ -162,6 +202,7 @@ pub fn parse_policy(bytes: &[u8]) -> Result<Policy, HostError> {
                 policy.forbid_manual_declassify = true;
             }
             "allow" => parse_allow(&mut s, &mut policy)?,
+            "release_budget" => parse_release_budget(&mut s, &mut policy)?,
             _ => {
                 return Err(HostError::new(
                     line_no,
@@ -221,6 +262,8 @@ fn parse_allow(s: &mut Scanner<'_>, policy: &mut Policy) -> Result<(), HostError
                 ));
             }
             need_hspace(s)?;
+            let target = parse_release_target(s)?;
+            need_hspace(s)?;
             let reason = s.read_string()?;
             if !has_no_controls(&reason) || reason.trim().is_empty() {
                 return Err(HostError::new(
@@ -242,11 +285,15 @@ fn parse_allow(s: &mut Scanner<'_>, policy: &mut Policy) -> Result<(), HostError
                 need_hspace(s)?;
             }
             let tags = parse_tag_list(s)?;
-            let key = (digest, reason);
+            let key = ReleaseKey {
+                digest,
+                target,
+                reason,
+            };
             if policy.releases.contains_key(&key) {
                 return Err(HostError::new(
                     s.line,
-                    "duplicate allow release directive for digest and reason",
+                    "duplicate allow release directive for digest, target, and reason",
                 ));
             }
             policy.releases.insert(key, ReleaseGrant { coarser, tags });
@@ -270,9 +317,65 @@ fn parse_allow(s: &mut Scanner<'_>, policy: &mut Policy) -> Result<(), HostError
     Ok(())
 }
 
+fn parse_release_target(s: &mut Scanner<'_>) -> Result<ReleaseTarget, HostError> {
+    let kw = s.read_ident()?;
+    need_hspace(s)?;
+    match kw {
+        "sink" => {
+            let sink = s.read_ident()?.to_owned();
+            if !is_ident(&sink) {
+                return Err(HostError::new(s.line, "invalid sink name in allow release"));
+            }
+            need_hspace(s)?;
+            if s.read_ident()? != "plan" {
+                return Err(HostError::new(
+                    s.line,
+                    "expected 'plan' after sink name in allow release",
+                ));
+            }
+            need_hspace(s)?;
+            let plan = s.read_nonneg_usize()?;
+            Ok(ReleaseTarget::SinkPlan { sink, plan })
+        }
+        "plan" => {
+            let plan = s.read_nonneg_usize()?;
+            Ok(ReleaseTarget::UnattachedPlan(plan))
+        }
+        _ => Err(HostError::new(
+            s.line,
+            format!("expected 'sink' or 'plan' target in allow release, got '{kw}'"),
+        )),
+    }
+}
+
+fn parse_release_budget(s: &mut Scanner<'_>, policy: &mut Policy) -> Result<(), HostError> {
+    need_hspace(s)?;
+    let kind = s.read_ident()?;
+    let target = if kind == "stdout" {
+        BudgetTarget::Stdout
+    } else {
+        need_hspace(s)?;
+        BudgetTarget::Target(parse_target_kind(s, kind)?)
+    };
+    need_hspace(s)?;
+    let max_runs = s.read_pos_usize()?;
+    if policy.release_budgets.contains_key(&target) {
+        return Err(HostError::new(
+            s.line,
+            "duplicate release_budget directive for target",
+        ));
+    }
+    policy.release_budgets.insert(target, max_runs);
+    Ok(())
+}
+
 fn parse_target(s: &mut Scanner<'_>) -> Result<Target, HostError> {
     let kind = s.read_ident()?;
     need_hspace(s)?;
+    parse_target_kind(s, kind)
+}
+
+fn parse_target_kind(s: &mut Scanner<'_>, kind: &str) -> Result<Target, HostError> {
     match kind {
         "file" => {
             let path = s.read_string()?;

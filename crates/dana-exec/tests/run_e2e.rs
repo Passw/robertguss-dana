@@ -13,7 +13,7 @@ use dana_core::ir::sha256::hmac_sha256;
 use dana_core::ir::{
     Base, ColGrain, Field, Gen, Label, Payload, Risk, ScalarTy, Trust, Value, Wire, hex,
 };
-use dana_exec::ffi::{SqliteConn, SqliteOpenMode, StepResult};
+use dana_exec::db::sqlite::{SqliteConn, SqliteOpenMode};
 use dana_exec::formats::compress::{CompressionKind, StreamDecoder};
 use parquet_test::read_parquet_fields;
 use std::error::Error;
@@ -141,7 +141,7 @@ fn expenses_e2e_csv_quarantine_sanitization_compress_and_observer_stdout()
 
     let zst_csv =
         "txt,n\n\"=SUM(1+1)\",1\n\"+cmd\",2\n\"-1\",3\n\"@app\",4\n\"\tlead\",5\n\"safe\",6\n";
-    let compressed = dana_exec::ffi::zstd_compress_block(zst_csv.as_bytes(), 3)?;
+    let compressed = dana_exec::formats::compress::zstd_compress_block(zst_csv.as_bytes(), 3)?;
     fs::write(tmp.path.join("in.csv.zst"), compressed)?;
 
     let out = run_cmd(
@@ -184,12 +184,12 @@ fn expenses_e2e_csv_quarantine_sanitization_compress_and_observer_stdout()
     let jsonl_text = fs::read_to_string(tmp.path.join("out.jsonl"))?;
     assert_eq!(jsonl_text.lines().count(), 6);
 
-    let mut pf = fs::File::open(tmp.path.join("out.parquet"))?;
+    let pf = fs::File::open(tmp.path.join("out.parquet"))?;
     let fields = vec![
         make_field("txt", Base::Text, false),
         make_field("n", Base::Int, false),
     ];
-    let batches = read_parquet_fields(&mut pf, &fields)?;
+    let batches = read_parquet_fields(pf, &fields)?;
     let total_rows: usize = batches.iter().map(|b| b.len).sum();
     assert_eq!(total_rows, 6);
     Ok(())
@@ -217,7 +217,11 @@ fn init_seminary_db(db_path: &Path) -> Result<(), Box<dyn Error>> {
             (4, 'd@example.org', 'Arts'),
             (5, 'e@example.org', 'Arts'),
             (6, 'f@example.org', 'Music'),
-            (7, 'g@example.org', 'History');
+            (7, 'g@example.org', 'Music'),
+            (8, 'h@example.org', 'Music'),
+            (9, 'i@example.org', 'History'),
+            (10, 'j@example.org', 'History'),
+            (11, 'k@example.org', 'History');
         INSERT INTO enrollments VALUES
             (11, 1, 3),
             (12, 1, 2),
@@ -226,7 +230,11 @@ fn init_seminary_db(db_path: &Path) -> Result<(), Box<dyn Error>> {
             (15, 4, 3),
             (16, 5, 3),
             (17, 6, 3),
-            (18, 7, 3);
+            (18, 7, 3),
+            (19, 8, 3),
+            (20, 9, 3),
+            (21, 10, 3),
+            (22, 11, 3);
         ",
     )?;
     Ok(())
@@ -292,10 +300,18 @@ fn protected_sqlite_to_parquet_export_gate_and_zero_leak_observer() -> Result<()
     assert!(!tmp.path.join("reports/enrollment.parquet").exists());
     assert!(!tmp.path.join("reports").exists());
 
+    let ledger_dir = tmp.path.join("e2e_ledger");
+    fs::create_dir_all(&ledger_dir)?;
+    #[cfg(unix)]
+    fs::set_permissions(&ledger_dir, fs::Permissions::from_mode(0o700))?;
+    let ledger_path = ledger_dir.join("dana.ledger");
+    let ledger_str = ledger_path.to_str().ok_or("non-utf8 ledger")?;
     let ok_out = run_cmd(
         &[
             "run",
             "--allow-export",
+            "--ledger",
+            ledger_str,
             "--root",
             tmp.path.to_str().ok_or("non-utf8")?,
             "--policy",
@@ -321,14 +337,14 @@ fn protected_sqlite_to_parquet_export_gate_and_zero_leak_observer() -> Result<()
         assert_eq!(file_mode, 0o600);
     }
 
-    let mut pf = fs::File::open(&out_parquet)?;
+    let pf = fs::File::open(&out_parquet)?;
     let fields = vec![
         make_field("program", Base::Text, false),
         make_field("headcount", Base::Int, false),
         make_field("credits", Base::Int, false),
         make_field("rank", Base::Int, false),
     ];
-    let batches = read_parquet_fields(&mut pf, &fields)?;
+    let batches = read_parquet_fields(pf, &fields)?;
     assert_eq!(batches.len(), 1);
     assert_eq!(batches[0].len, 1);
     assert_eq!(
@@ -374,6 +390,8 @@ fn protected_sqlite_to_parquet_export_gate_and_zero_leak_observer() -> Result<()
         &[
             "run",
             "--allow-export",
+            "--ledger",
+            ledger_str,
             "--root",
             tmp.path.to_str().ok_or("non-utf8")?,
             "--policy",
@@ -400,10 +418,18 @@ fn fail_closed_postgres_and_sqlite_tx_rollback() -> Result<(), Box<dyn Error>> {
     let tmp = TempDir::new("sec_boundaries")?;
     let root = repo_root();
 
+    let sec_ledger_dir = tmp.path.join("sec_ledger");
+    fs::create_dir_all(&sec_ledger_dir)?;
+    #[cfg(unix)]
+    fs::set_permissions(&sec_ledger_dir, fs::Permissions::from_mode(0o700))?;
+    let sec_ledger_path = sec_ledger_dir.join("dana.ledger");
+    let sec_ledger_str = sec_ledger_path.to_str().ok_or("non-utf8 ledger")?;
     let enroll_pg = run_cmd(
         &[
             "run",
             "--allow-export",
+            "--ledger",
+            sec_ledger_str,
             "--root",
             tmp.path.to_str().ok_or("non-utf8")?,
             "--policy",
@@ -577,11 +603,12 @@ fn fail_closed_postgres_and_sqlite_tx_rollback() -> Result<(), Box<dyn Error>> {
         )?;
         let mut stmt =
             conn.prepare("SELECT dept, item_id, score FROM target_tbl ORDER BY dept, item_id")?;
-        while stmt.step()? == StepResult::Row {
+        let mut qrows = stmt.query();
+        while let Some(row) = qrows.next_row()? {
             rows.push((
-                stmt.column_text(0)?,
-                stmt.column_int64(1),
-                stmt.column_int64(2),
+                row.column_text(0)?,
+                row.column_int64(1),
+                row.column_int64(2),
             ));
         }
     }
@@ -644,11 +671,12 @@ fn fail_closed_postgres_and_sqlite_tx_rollback() -> Result<(), Box<dyn Error>> {
         )?;
         let mut stmt =
             conn.prepare("SELECT dept, item_id, score FROM target_tbl ORDER BY dept, item_id")?;
-        while stmt.step()? == StepResult::Row {
+        let mut qrows = stmt.query();
+        while let Some(row) = qrows.next_row()? {
             after_rb.push((
-                stmt.column_text(0)?,
-                stmt.column_int64(1),
-                stmt.column_int64(2),
+                row.column_text(0)?,
+                row.column_int64(1),
+                row.column_int64(2),
             ));
         }
     }

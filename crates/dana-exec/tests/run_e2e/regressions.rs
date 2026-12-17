@@ -1,7 +1,7 @@
 #![forbid(unsafe_code)]
 
 use crate::{TempDir, assert_err, assert_ok, run_cmd};
-use dana_exec::ffi::{SqliteConn, SqliteOpenMode};
+use dana_exec::db::sqlite::{SqliteConn, SqliteOpenMode};
 use std::error::Error;
 use std::fs;
 
@@ -62,10 +62,20 @@ fn protected_stdout_requires_allow_export_before_source_access() -> Result<(), B
     assert_eq!(err_zero, err_two);
     assert_eq!(no_exp_zero.stdout, no_exp_two.stdout);
 
+    let ledger_dir = tmp.path.join("reg_ledger");
+    fs::create_dir_all(&ledger_dir)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&ledger_dir, fs::Permissions::from_mode(0o700))?;
+    }
+    let ledger_path = ledger_dir.join("dana.ledger");
     let with_exp = run_cmd(
         &[
             "run",
             "--allow-export",
+            "--ledger",
+            ledger_path.to_str().ok_or("utf8")?,
             "--root",
             tmp.path.to_str().ok_or("utf8")?,
             "--policy",
@@ -416,9 +426,9 @@ sink out = stdout from u
 
     let db_path = dir.path.join("before_trust.db");
     {
-        let conn = dana_exec::ffi::SqliteConn::open_nofollow(
+        let conn = dana_exec::db::sqlite::SqliteConn::open_nofollow(
             db_path.to_str().ok_or("utf8")?,
-            dana_exec::ffi::SqliteOpenMode::ReadWriteCreate,
+            dana_exec::db::sqlite::SqliteOpenMode::ReadWriteCreate,
         )?;
         conn.execute_batch(
             "CREATE TABLE dst (id INTEGER PRIMARY KEY NOT NULL, bio TEXT NOT NULL);
@@ -602,9 +612,9 @@ sink out = stdout from p
 
     let extra_uk_db = dir.path.join("extra_uk.db");
     {
-        let conn = dana_exec::ffi::SqliteConn::open_nofollow(
+        let conn = dana_exec::db::sqlite::SqliteConn::open_nofollow(
             extra_uk_db.to_str().ok_or("utf8")?,
-            dana_exec::ffi::SqliteOpenMode::ReadWriteCreate,
+            dana_exec::db::sqlite::SqliteOpenMode::ReadWriteCreate,
         )?;
         conn.execute_batch(
             "CREATE TABLE src (id INTEGER PRIMARY KEY NOT NULL, note TEXT NOT NULL);
@@ -651,9 +661,9 @@ sink out = db_upsert(Store, "dst", key: .id, allows: []) from s
 
     let view_alias_db = dir.path.join("view_alias.db");
     {
-        let conn = dana_exec::ffi::SqliteConn::open_nofollow(
+        let conn = dana_exec::db::sqlite::SqliteConn::open_nofollow(
             view_alias_db.to_str().ok_or("utf8")?,
-            dana_exec::ffi::SqliteOpenMode::ReadWriteCreate,
+            dana_exec::db::sqlite::SqliteOpenMode::ReadWriteCreate,
         )?;
         conn.execute_batch(
             "CREATE TABLE t (id INTEGER PRIMARY KEY NOT NULL);

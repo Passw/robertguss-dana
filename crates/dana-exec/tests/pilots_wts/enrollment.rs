@@ -15,15 +15,14 @@ use dana_exec::db::postgres::PostgresClient;
 use dana_exec::formats::StreamSinks;
 use dana_exec::formats::parquet::ParquetCompression;
 use dana_exec::formats::parquet::reader::{read_parquet_metadata, stream_parquet_source};
-use dana_exec::formats::parquet::thrift::CompressionCodec;
 use dana_exec::mcp::McpConfig;
 use dana_exec::runtime::dry_run::{PROTECTED_DRY_RUN_ACK, dry_run_with_config};
 use dana_exec::runtime::explain::explain_source;
 use dana_exec::runtime::{RunConfig, run_with_config};
 use dana_exec::vm::batch::{ColumnBatch, batches_to_rows};
+use parquet::basic::Compression;
 use std::collections::BTreeMap;
 use std::fs::{self, File};
-use std::io::BufReader;
 
 fn enrollment_verify_source() -> Source {
     Source {
@@ -229,6 +228,7 @@ fn pilot_enrollment_report_e2e_zero_leaks() -> Result<(), String> {
         params: BTreeMap::new(),
         allow_export: false,
         parquet_compression: ParquetCompression::Zstd,
+        durability: Default::default(),
     };
     let denied = run_with_config(&cfg_enr)
         .err()
@@ -259,8 +259,17 @@ fn pilot_enrollment_report_e2e_zero_leaks() -> Result<(), String> {
     let _ = db_bindings;
     assert!(!root.join("reports/enrollment.parquet").exists());
 
+    let ledger_dir = dir.path().join("enr_ledger");
+    fs::create_dir_all(&ledger_dir).map_err(|e| e.to_string())?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&ledger_dir, fs::Permissions::from_mode(0o700))
+            .map_err(|e| e.to_string())?;
+    }
     let mut cfg_enr_export = cfg_enr;
     cfg_enr_export.allow_export = true;
+    cfg_enr_export.durability.ledger = Some(ledger_dir.join("dana.ledger"));
     let run_out = run_with_config(&cfg_enr_export)?;
     assert_eq!(run_out, "ok\n");
     assert_no_sentinels("enr-run", &run_out, &sentinels);
@@ -269,16 +278,12 @@ fn pilot_enrollment_report_e2e_zero_leaks() -> Result<(), String> {
     assert_mode(&root.join("reports"), 0o700)?;
     assert_mode(&pq_path, 0o600)?;
 
-    let mut meta_reader = BufReader::new(File::open(&pq_path).map_err(|e| e.to_string())?);
-    let pq_meta = read_parquet_metadata(&mut meta_reader)?;
-    assert_eq!(pq_meta.num_rows, 3);
-    assert!(!pq_meta.row_groups.is_empty());
-    for rg in &pq_meta.row_groups {
-        for col in &rg.columns {
-            assert_eq!(
-                col.meta_data.as_ref().map(|m| m.codec),
-                Some(CompressionCodec::Zstd)
-            );
+    let pq_meta = read_parquet_metadata(File::open(&pq_path).map_err(|e| e.to_string())?)?;
+    assert_eq!(pq_meta.file_metadata().num_rows(), 2);
+    assert!(pq_meta.num_row_groups() > 0);
+    for rg in pq_meta.row_groups() {
+        for col in rg.columns() {
+            assert!(matches!(col.compression(), Compression::ZSTD(_)));
         }
     }
 
@@ -295,10 +300,14 @@ fn pilot_enrollment_report_e2e_zero_leaks() -> Result<(), String> {
         on_ok: &mut on_ok,
         on_bad: &mut on_bad,
     };
-    let mut br = BufReader::new(File::open(&pq_path).map_err(|e| e.to_string())?);
-    stream_parquet_source(&mut br, &pq_source, None, &mut sinks)?;
+    stream_parquet_source(
+        File::open(&pq_path).map_err(|e| e.to_string())?,
+        &pq_source,
+        None,
+        &mut sinks,
+    )?;
     let pq_rows = batches_to_rows(&batches);
-    assert_eq!(pq_rows.len(), 3);
+    assert_eq!(pq_rows.len(), 2);
     let actual: Vec<(Payload, Payload, Payload, Payload)> = pq_rows
         .iter()
         .map(|r| {
@@ -318,12 +327,6 @@ fn pilot_enrollment_report_e2e_zero_leaks() -> Result<(), String> {
                 Payload::Int(5),
                 Payload::Int(20),
                 Payload::Int(1),
-            ),
-            (
-                Payload::Text("Arts".into()),
-                Payload::Int(5),
-                Payload::Int(17),
-                Payload::Int(2),
             ),
             (
                 Payload::Text("Divinity".into()),
@@ -377,6 +380,7 @@ fn pilot_expenses_e2e() -> Result<(), String> {
         params: BTreeMap::new(),
         allow_export: false,
         parquet_compression: ParquetCompression::Zstd,
+        durability: Default::default(),
     };
     let exp_out = run_with_config(&cfg_exp)?;
     assert!(exp_out.contains("Travel,0.3\n"));

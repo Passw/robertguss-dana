@@ -10,10 +10,11 @@ use dana_core::host::lock::parse_lock;
 use dana_core::host::policy::parse_policy;
 use dana_core::ir::{Input, Record, Source};
 use dana_exec::db::postgres::PostgresClient;
+use dana_exec::db::sqlite::{SqliteConn, SqliteOpenMode};
 use dana_exec::db::{SqlParam, parse_postgres_uri};
-use dana_exec::ffi::{SecretBuf, SqliteConn, SqliteOpenMode};
 use dana_exec::plan::window_post::parse_arbitrary_decimal_to_scaled_bigint;
 use dana_exec::plan::{PlanAnalysis, SqlGroup, analyze_program};
+use dana_exec::secret::SecretBuf;
 use dana_exec::vm::batch::{ColumnBatch, DEFAULT_BATCH_SIZE};
 use dana_exec::vm::optimize::ParquetScanOpt;
 use dana_exec::vm::stream::VmError;
@@ -192,11 +193,10 @@ sink out = stdout from p
 "#;
     let unit_sq = check_source(sentinel_src.as_bytes(), &policy, Some(&sq_lock))
         .map_err(|d| d.render(Some(sentinel_src)))?;
-    assert_eq!(
+    assert!(
         analyze_program(&unit_sq.program, Some(&sq_lock))
             .groups
-            .len(),
-        1
+            .is_empty()
     );
     let unit_pg = check_source(sentinel_src.as_bytes(), &policy, Some(&pg_lock))
         .map_err(|d| d.render(Some(sentinel_src)))?;
@@ -452,8 +452,12 @@ sink o2 = stdout from p_sum"#;
     let unit_sq_sp = check_source(split_ok_src.as_bytes(), &policy, Some(&sq_lock))
         .map_err(|d| d.render(Some(split_ok_src)))?;
     let plan_sq_sp = analyze_program(&unit_sq_sp.program, Some(&sq_lock));
-    assert_eq!(plan_sq_sp.groups.len(), 2);
-    assert!(plan_sq_sp.groups.iter().all(|g| !g.post_ops.is_empty()));
+    assert!(plan_sq_sp.groups.is_empty());
+    let unit_pg_sp = check_source(split_ok_src.as_bytes(), &policy, Some(&pg_lock))
+        .map_err(|d| d.render(Some(split_ok_src)))?;
+    let plan_pg_sp = analyze_program(&unit_pg_sp.program, Some(&pg_lock));
+    assert_eq!(plan_pg_sp.groups.len(), 2);
+    assert!(plan_pg_sp.groups.iter().any(|g| !g.post_ops.is_empty()));
     let oracle_sp = oracle_stdout_csv(
         split_ok_src,
         policy_src,
@@ -549,8 +553,12 @@ sink o2 = stdout from vm_p"#;
     let unit_sr = check_source(shared_read_src.as_bytes(), &policy, Some(&sq_lock))
         .map_err(|d| d.render(Some(shared_read_src)))?;
     let plan_sr = analyze_program(&unit_sr.program, Some(&sq_lock));
-    assert_eq!(plan_sr.groups.len(), 1);
-    assert!(!plan_sr.is_absorbed(0));
+    assert!(plan_sr.groups.is_empty());
+    let unit_sr_pg = check_source(shared_read_src.as_bytes(), &policy, Some(&pg_lock))
+        .map_err(|d| d.render(Some(shared_read_src)))?;
+    let plan_sr_pg = analyze_program(&unit_sr_pg.program, Some(&pg_lock));
+    assert_eq!(plan_sr_pg.groups.len(), 1);
+    assert!(!plan_sr_pg.is_absorbed(0));
     let oracle_sr = oracle_stdout_csv(
         shared_read_src,
         policy_src,
@@ -639,7 +647,7 @@ impl LiveHost for SpyHost {
 fn shared_base_read_executes_sql_group_without_being_stolen_by_vm()
 -> Result<(), Box<dyn std::error::Error>> {
     let lock = parse_lock(
-        br#"database Store sqlite
+        br#"database Store postgres
 table "nums" {
   row []
   order []
@@ -682,7 +690,7 @@ sink o2 = stdout from vm_p"#;
 fn dead_or_test_only_pipelines_do_not_prevent_read_absorption_or_emit_phantom_groups()
 -> Result<(), Box<dyn std::error::Error>> {
     let lock = parse_lock(
-        br#"database Store sqlite
+        br#"database Store postgres
 table "nums" {
   row []
   order []

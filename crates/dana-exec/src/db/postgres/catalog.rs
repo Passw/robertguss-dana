@@ -18,6 +18,9 @@ pub struct PgTableIdentity {
     pub db_oid: i64,
     pub rel_oid: i64,
     pub covered_oids: BTreeSet<i64>,
+    pub has_inherited_children: bool,
+    pub interval_cols: BTreeSet<String>,
+    pub validated_checks: BTreeSet<String>,
 }
 
 #[derive(Debug)]
@@ -84,7 +87,7 @@ impl PostgresClient {
         lock: &EntryLock,
         mode: PgLockMode<'_>,
     ) -> Result<PgTableIdentity, String> {
-        let (identity, relkind) = self.resolve_table_identity_and_kind(table)?;
+        let (mut identity, relkind) = self.resolve_table_identity_and_kind(table)?;
         let table_oid = identity.rel_oid;
         if matches!(mode, PgLockMode::Upsert { .. }) && !matches!(relkind.as_str(), "r" | "p") {
             return Err(format!(
@@ -139,6 +142,9 @@ impl PostgresClient {
                     lk.name
                 ));
             };
+            if live.type_oid == oid::INTERVAL {
+                identity.interval_cols.insert(lk.name.clone());
+            }
             if !live.generated.is_empty() {
                 return Err(format!(
                     "PostgreSQL schema drift: generated column '{}' in '{table}' is unsupported",
@@ -153,7 +159,12 @@ impl PostgresClient {
             }
             if matches!(
                 live.type_oid,
-                oid::NUMERIC | oid::TIMESTAMPTZ | oid::TIMESTAMP | oid::VARCHAR | oid::TEXT
+                oid::NUMERIC
+                    | oid::TIMESTAMPTZ
+                    | oid::TIMESTAMP
+                    | oid::VARCHAR
+                    | oid::BPCHAR
+                    | oid::TEXT
             ) && native_catalog_type(live.type_oid, live.type_modifier)? != Some(lk.native_type)
             {
                 return Err(format!(
@@ -320,6 +331,19 @@ impl PostgresClient {
                     ));
                 }
             }
+        }
+        if matches!(mode, PgLockMode::Read) && matches!(relkind.as_str(), "r" | "p") {
+            let chk_sql = "SELECT pg_catalog.pg_get_constraintdef(c.oid) \
+                           FROM pg_catalog.pg_constraint c \
+                           WHERE c.conrelid = $1::oid AND c.contype = 'c' AND c.convalidated AND NOT c.connoinherit";
+            self.query_rows_text(chk_sql, &[SqlParam::Int(table_oid)], |_, cells| {
+                if let Some(Some(raw)) = cells.first()
+                    && let Ok(def) = std::str::from_utf8(raw)
+                {
+                    identity.validated_checks.insert(def.to_owned());
+                }
+                Ok(())
+            })?;
         }
         Ok(identity)
     }
@@ -564,12 +588,16 @@ impl PostgresClient {
             }
             Ok(())
         })?;
+        let has_inherited_children = relkind == "r" && covered_oids.len() > 1;
         Ok((
             PgTableIdentity {
                 cluster,
                 db_oid,
                 rel_oid,
                 covered_oids,
+                has_inherited_children,
+                interval_cols: BTreeSet::new(),
+                validated_checks: BTreeSet::new(),
             },
             relkind,
         ))
@@ -612,11 +640,23 @@ fn native_catalog_type(oid: u32, modifier: i32) -> Result<Option<NativeType>, St
             }
             Ok(Some(NativeType::TextSized(max_len)))
         }
-        (oid::NUMERIC | oid::TIMESTAMPTZ | oid::TIMESTAMP | oid::VARCHAR | oid::TEXT, m)
-            if m != -1 =>
-        {
-            Err("invalid PostgreSQL type modifier".into())
+        (oid::BPCHAR, m) if m >= 5 => {
+            let max_len = u32::try_from(m - 4)
+                .map_err(|_| "invalid PostgreSQL bpchar modifier".to_owned())?;
+            if max_len > 10_485_760 {
+                return Err("unsupported PostgreSQL bpchar modifier".into());
+            }
+            Ok(Some(NativeType::BpcharSized(max_len)))
         }
+        (
+            oid::NUMERIC
+            | oid::TIMESTAMPTZ
+            | oid::TIMESTAMP
+            | oid::VARCHAR
+            | oid::BPCHAR
+            | oid::TEXT,
+            m,
+        ) if m != -1 => Err("invalid PostgreSQL type modifier".into()),
         _ => Ok(native_type_from_pg_oid(oid)),
     }
 }

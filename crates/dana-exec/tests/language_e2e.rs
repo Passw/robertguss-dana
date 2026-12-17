@@ -12,7 +12,7 @@ mod test_diffs;
 use dana_core::frontend::check_source_with_export;
 use dana_core::host::{lock::parse_lock, policy::parse_policy};
 use dana_core::ir::hex;
-use dana_exec::ffi::{SqliteConn, SqliteOpenMode};
+use dana_exec::db::sqlite::{SqliteConn, SqliteOpenMode};
 use std::error::Error;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -349,8 +349,10 @@ sink preview = stdout from cleared
 allow read file \"people.csv\" [pii]
 allow write file \"public_out.csv\" []
 allow export file \"public_out.csv\" []
-allow release \"{digest}\" \"suppression\" [pii]
-allow release \"{digest}\" \"shuffle\" [pii]
+allow release \"{digest}\" sink pub_csv plan 2 \"suppression\" [pii]
+allow release \"{digest}\" sink preview plan 2 \"suppression\" [pii]
+allow release \"{digest}\" sink pub_csv plan 3 \"shuffle\" [pii]
+allow release \"{digest}\" sink preview plan 3 \"shuffle\" [pii]
 "
     );
     fs::write(dir.path.join("dana.policy"), &approved_pol)?;
@@ -398,6 +400,12 @@ allow release \"{digest}\" \"shuffle\" [pii]
         "explain must report protected job_outcome and visible residual_outcome:\n{explain_out}"
     );
 
+    let ledger_dir = dir.path.join("ledger");
+    fs::create_dir_all(&ledger_dir)?;
+    #[cfg(unix)]
+    fs::set_permissions(&ledger_dir, fs::Permissions::from_mode(0o700))?;
+    let ledger_path = ledger_dir.join("dana.ledger");
+    let ledger_str = ledger_path.to_string_lossy().into_owned();
     let run_out = expect_ok(
         &run_dana(
             &[
@@ -410,6 +418,8 @@ allow release \"{digest}\" \"shuffle\" [pii]
                 "--root",
                 ".",
                 "--allow-export",
+                "--ledger",
+                &ledger_str,
             ],
             &dir.path,
         )?,
@@ -485,7 +495,9 @@ sink s_mem = stdout from part_mem
     fs::write(
         dir.path.join("partial.policy"),
         format!(
-            "allow read db App \"people\" [pii]\nallow release \"{part_digest}\" \"public_val\" [pii]\n"
+            "allow read db App \"people\" [pii]\n\
+             allow release \"{part_digest}\" sink s_col plan 1 \"public_val\" [pii]\n\
+             allow release \"{part_digest}\" sink s_mem plan 1 \"public_val\" [pii]\n"
         ),
     )?;
     let mut cmd = Command::new(PathBuf::from(env!("CARGO_BIN_EXE_dana")));
@@ -501,6 +513,8 @@ sink s_mem = stdout from part_mem
             "--lock",
             "db.lock",
             "--allow-export",
+            "--ledger",
+            &ledger_str,
         ])
         .current_dir(&dir.path);
     let part_out = expect_ok(&cmd.output()?, "partial clearance run")?;
@@ -587,6 +601,8 @@ sink s = stdout from people.ok
                 "--root",
                 ".",
                 "--allow-export",
+                "--ledger",
+                &ledger_str,
             ],
             &dir.path,
         )?,
@@ -618,7 +634,7 @@ sink s = stdout from p
     };
     let secret_pol_res = parse_policy(
         format!(
-            "allow read file \"vault.csv\" [secret]\nallow release \"{sec_digest}\" \"bad\" [secret]\n"
+            "allow read file \"vault.csv\" [secret]\nallow release \"{sec_digest}\" sink s plan 1 \"bad\" [secret]\n"
         )
         .as_bytes(),
     );

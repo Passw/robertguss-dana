@@ -14,7 +14,7 @@ use dana_core::host::policy::parse_policy;
 use dana_core::ir::{Base, Trust, hex};
 use dana_exec::db::parse_postgres_uri;
 use dana_exec::db::postgres::PostgresClient;
-use dana_exec::ffi::{SqliteConn, SqliteOpenMode};
+use dana_exec::db::sqlite::{SqliteConn, SqliteOpenMode};
 use dana_exec::runtime::explain::explain_source;
 use dana_exec::runtime::infer_schema::{InferSchemaConfig, InferTarget, run_infer_schema};
 use dana_exec::runtime::schema_sync::{
@@ -703,7 +703,7 @@ sink preview = stdout from monthly
     let dig = hex(&pre_unit.digest);
     let approved_policy_src = format!(
         "allow read db Store \"orders\" [financial, pii]\n\
-         allow release \"{dig}\" \"suppression\" coarser [month] [pii]\n"
+         allow release \"{dig}\" sink preview plan 3 \"suppression\" coarser [month] [pii]\n"
     );
     let approved_policy = parse_policy(approved_policy_src.as_bytes())?;
     let supp_explained = explain_source(supp_src.as_bytes(), &approved_policy, Some(&lock))?;

@@ -1,16 +1,10 @@
 #![forbid(unsafe_code)]
 
-use crate::db::sqlite::{decode_sqlite_cell, map_sqlite_err};
-use crate::db::{SqlParam, quote_sql_ident};
-use crate::ffi::{SqliteConn, SqliteOpenMode, SqliteStmt, SqliteValueType, StepResult};
+use crate::db::quote_sql_ident;
+use crate::db::sqlite::{SqliteConn, SqliteOpenMode, SqliteValueType, map_sqlite_err};
 use crate::formats::fs_safe::resolve_host_sqlite_path;
-use crate::formats::{format_date_iso, format_decimal_canonical, format_timestamp_iso};
-use crate::plan::SqlGroup;
-use crate::plan::window_post::finalize_window_post_batch;
-use crate::vm::batch::{BatchBuilder, ColumnBatch, DEFAULT_BATCH_SIZE};
-use crate::vm::stream::PushFlow;
 use dana_core::host::lock::NativeType;
-use dana_core::ir::{Payload, Value, quote};
+use dana_core::ir::quote;
 use std::path::Path;
 
 #[derive(Clone, Debug)]
@@ -51,10 +45,11 @@ fn introspect_sqlite_in_tx(conn: &SqliteConn) -> Result<Vec<SqliteIntrospectedTa
                  ORDER BY name",
             )
             .map_err(map_sqlite_err)?;
-        while stmt.step().map_err(map_sqlite_err)? == StepResult::Row {
-            let name = stmt.column_text(0).map_err(map_sqlite_err)?;
-            let is_virtual = if stmt.column_type(1) != SqliteValueType::Null {
-                let ddl = stmt.column_text(1).map_err(map_sqlite_err)?;
+        let mut rows = stmt.query();
+        while let Some(row) = rows.next_row().map_err(map_sqlite_err)? {
+            let name = row.column_text(0).map_err(map_sqlite_err)?;
+            let is_virtual = if row.column_type(1) != SqliteValueType::Null {
+                let ddl = row.column_text(1).map_err(map_sqlite_err)?;
                 ddl.trim_start()
                     .to_ascii_uppercase()
                     .starts_with("CREATE VIRTUAL TABLE")
@@ -74,12 +69,13 @@ fn introspect_sqlite_in_tx(conn: &SqliteConn) -> Result<Vec<SqliteIntrospectedTa
         {
             let pragma = format!("PRAGMA main.table_xinfo({quoted_table})");
             let mut stmt = conn.prepare(&pragma).map_err(map_sqlite_err)?;
-            while stmt.step().map_err(map_sqlite_err)? == StepResult::Row {
-                let name = stmt.column_text(1).map_err(map_sqlite_err)?;
-                let declared_type = stmt.column_text(2).map_err(map_sqlite_err)?;
-                let notnull = stmt.column_int64(3) != 0;
-                let pk = stmt.column_int64(5);
-                let hidden = stmt.column_int64(6);
+            let mut rows = stmt.query();
+            while let Some(row) = rows.next_row().map_err(map_sqlite_err)? {
+                let name = row.column_text(1).map_err(map_sqlite_err)?;
+                let declared_type = row.column_text(2).map_err(map_sqlite_err)?;
+                let notnull = row.column_int64(3) != 0;
+                let pk = row.column_int64(5);
+                let hidden = row.column_int64(6);
                 let native_type = map_sqlite_declared_type(&declared_type);
                 columns.push(SqliteIntrospectedColumn {
                     name,
@@ -115,10 +111,11 @@ fn introspect_sqlite_in_tx(conn: &SqliteConn) -> Result<Vec<SqliteIntrospectedTa
         {
             let pragma = format!("PRAGMA main.index_list({quoted_table})");
             let mut stmt = conn.prepare(&pragma).map_err(map_sqlite_err)?;
-            while stmt.step().map_err(map_sqlite_err)? == StepResult::Row {
-                let idx_name = stmt.column_text(1).map_err(map_sqlite_err)?;
-                let unique = stmt.column_int64(2) != 0;
-                let partial = stmt.column_int64(4) != 0;
+            let mut rows = stmt.query();
+            while let Some(row) = rows.next_row().map_err(map_sqlite_err)? {
+                let idx_name = row.column_text(1).map_err(map_sqlite_err)?;
+                let unique = row.column_int64(2) != 0;
+                let partial = row.column_int64(4) != 0;
                 if unique && !partial {
                     idx_names.push(idx_name);
                 }
@@ -130,13 +127,14 @@ fn introspect_sqlite_in_tx(conn: &SqliteConn) -> Result<Vec<SqliteIntrospectedTa
             let mut stmt = conn.prepare(&pragma).map_err(map_sqlite_err)?;
             let mut cols = Vec::new();
             let mut valid = true;
-            while stmt.step().map_err(map_sqlite_err)? == StepResult::Row {
-                let cid = stmt.column_int64(1);
+            let mut rows = stmt.query();
+            while let Some(row) = rows.next_row().map_err(map_sqlite_err)? {
+                let cid = row.column_int64(1);
                 if cid < 0 {
                     valid = false;
                     break;
                 }
-                let cname = stmt.column_text(2).map_err(map_sqlite_err)?;
+                let cname = row.column_text(2).map_err(map_sqlite_err)?;
                 if !columns
                     .iter()
                     .any(|c| c.name == cname && !c.nullable && c.hidden == 0)
@@ -186,88 +184,5 @@ pub fn map_sqlite_declared_type(declared: &str) -> Option<NativeType> {
         "DATE" => Some(NativeType::Date),
         "TIMESTAMPTZ" | "TIMESTAMP" | "DATETIME" => Some(NativeType::Timestamptz),
         _ => None,
-    }
-}
-
-pub(crate) fn query_sqlite_sql_group_in_tx(
-    conn: &SqliteConn,
-    group: &SqlGroup,
-    on_batch: &mut impl FnMut(ColumnBatch) -> Result<PushFlow, String>,
-) -> Result<(), String> {
-    let mut stmt = conn.prepare(&group.sql).map_err(map_sqlite_err)?;
-    for (pi, param) in group.params.iter().enumerate() {
-        let idx =
-            i32::try_from(pi + 1).map_err(|_| "SQLite parameter index overflow".to_owned())?;
-        bind_sql_param(&mut stmt, idx, param)?;
-    }
-
-    let actual_cols = stmt.column_count();
-    if actual_cols != group.sql_col_tys.len() {
-        return Err(format!(
-            "SQLite pushdown column count mismatch: expected {}, got {actual_cols}",
-            group.sql_col_tys.len()
-        ));
-    }
-
-    let mut bb = BatchBuilder::new(group.sql_col_tys.clone(), DEFAULT_BATCH_SIZE);
-    let mut row_payloads = vec![Payload::None; group.sql_col_tys.len()];
-    let can_cancel = !group.has_fallible && group.post_ops.is_empty();
-    let mut done = false;
-
-    while stmt.step().map_err(map_sqlite_err)? == StepResult::Row {
-        for (ci, &ty) in group.sql_col_tys.iter().enumerate() {
-            let cname = stmt.column_name(ci).unwrap_or_else(|| format!("col_{ci}"));
-            let payload = decode_sqlite_cell(&stmt, ci, &cname, ty)?;
-            if !Value(ty, payload.clone()).valid() {
-                return Err(format!(
-                    "SQLite pushdown column '{cname}' value out of Dana domain"
-                ));
-            }
-            row_payloads[ci] = payload;
-        }
-        bb.push_payloads(&row_payloads);
-        if bb.is_full()
-            && let Some(batch) = bb.flush()
-        {
-            let finalized = finalize_window_post_batch(batch, &group.post_ops, &group.out_col_tys)?;
-            if !done && on_batch(finalized)? == PushFlow::Done {
-                if can_cancel {
-                    return Ok(());
-                }
-                done = true;
-            }
-        }
-    }
-
-    if let Some(batch) = bb.flush() {
-        let finalized = finalize_window_post_batch(batch, &group.post_ops, &group.out_col_tys)?;
-        if !done {
-            let _ = on_batch(finalized)?;
-        }
-    }
-    Ok(())
-}
-
-pub fn bind_sql_param(stmt: &mut SqliteStmt<'_>, idx: i32, param: &SqlParam) -> Result<(), String> {
-    match param {
-        SqlParam::Null => stmt.bind_null(idx).map_err(map_sqlite_err),
-        SqlParam::Int(v) | SqlParam::Duration(v) => {
-            stmt.bind_int64(idx, *v).map_err(map_sqlite_err)
-        }
-        SqlParam::Bool(b) => stmt.bind_int64(idx, i64::from(*b)).map_err(map_sqlite_err),
-        SqlParam::Float(bits) => stmt
-            .bind_double(idx, f64::from_bits(*bits))
-            .map_err(map_sqlite_err),
-        SqlParam::Decimal(d) => stmt
-            .bind_text(idx, &format_decimal_canonical(*d))
-            .map_err(map_sqlite_err),
-        SqlParam::Text(s) => stmt.bind_text(idx, s).map_err(map_sqlite_err),
-        SqlParam::Bytes(b) => stmt.bind_blob(idx, b).map_err(map_sqlite_err),
-        SqlParam::Date(d) => stmt
-            .bind_text(idx, &format_date_iso(*d))
-            .map_err(map_sqlite_err),
-        SqlParam::Timestamp(t) => stmt
-            .bind_text(idx, &format_timestamp_iso(*t))
-            .map_err(map_sqlite_err),
     }
 }

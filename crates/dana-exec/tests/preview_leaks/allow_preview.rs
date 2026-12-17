@@ -3,7 +3,7 @@
 use crate::temp::TempDir;
 use crate::{clean_dana_env, dana_bin};
 use dana_core::host::{lock::parse_lock, policy::parse_policy};
-use dana_exec::ffi::{SqliteConn, SqliteOpenMode, StepResult};
+use dana_exec::db::sqlite::{SqliteConn, SqliteOpenMode};
 use dana_exec::formats::parquet::ParquetCompression;
 use dana_exec::runtime::dry_run::{
     PROTECTED_DRY_RUN_ACK, dry_run_with_config, dry_run_with_preview,
@@ -169,9 +169,13 @@ allow export file \"never_written.csv\" [pii]\n";
     let mut cnt = conn
         .prepare("SELECT COUNT(*) FROM target2")
         .map_err(|e| e.to_string())?;
-    assert_eq!(cnt.step().map_err(|e| e.to_string())?, StepResult::Row);
+    let mut rows = cnt.query();
+    let row = rows
+        .next_row()
+        .map_err(|e| e.to_string())?
+        .ok_or("expected count row")?;
     assert_eq!(
-        cnt.column_int64(0),
+        row.column_int64(0),
         2,
         "dry-run --allow-preview must perform zero DB writes"
     );
@@ -188,6 +192,7 @@ allow export file \"never_written.csv\" [pii]\n";
         params: BTreeMap::new(),
         allow_export: false,
         parquet_compression: ParquetCompression::Zstd,
+        durability: Default::default(),
     };
     assert_eq!(dry_run_with_config(&sec_cfg)?, PROTECTED_DRY_RUN_ACK);
     let sec_preview = dry_run_with_preview(&sec_cfg, PreviewMode::AllowPreview)?;
@@ -307,6 +312,7 @@ sink out = stdout from p
             params: BTreeMap::new(),
             allow_export: false,
             parquet_compression: ParquetCompression::Zstd,
+            durability: Default::default(),
         },
         PreviewMode::AllowPreview,
     )?;
@@ -335,6 +341,7 @@ sink out = stdout from s.ok
             params: BTreeMap::new(),
             allow_export: false,
             parquet_compression: ParquetCompression::Zstd,
+            durability: Default::default(),
         },
         PreviewMode::AllowPreview,
     )?;
@@ -370,6 +377,7 @@ sink out = stdout from p
             params: BTreeMap::new(),
             allow_export: false,
             parquet_compression: ParquetCompression::Zstd,
+            durability: Default::default(),
         },
         PreviewMode::AllowPreview,
     )?;
@@ -384,6 +392,7 @@ sink out = stdout from p
             params: BTreeMap::new(),
             allow_export: false,
             parquet_compression: ParquetCompression::Zstd,
+            durability: Default::default(),
         },
         PreviewMode::AllowPreview,
     )?;
@@ -422,6 +431,7 @@ sink out = stdout from s
             params: BTreeMap::new(),
             allow_export: false,
             parquet_compression: ParquetCompression::Zstd,
+            durability: Default::default(),
         },
         PreviewMode::AllowPreview,
     )?;
@@ -489,6 +499,7 @@ allow write db Store "dst" []
         params: BTreeMap::new(),
         allow_export: false,
         parquet_compression: ParquetCompression::Zstd,
+        durability: Default::default(),
     };
 
     let strict_empty = dry_run_with_config(&cfg)?;

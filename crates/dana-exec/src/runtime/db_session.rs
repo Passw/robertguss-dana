@@ -1,22 +1,21 @@
 #![forbid(unsafe_code)]
 
 use crate::db::postgres::{
-    PgClusterId, PgTableIdentity, PostgresClient, admit_postgres_source_in_tx,
+    PgClusterId, PgTableIdentity, PostgresClient, admit_postgres_source_fast_in_tx,
     query_postgres_source_in_tx, query_postgres_sql_group_in_tx,
 };
 use crate::db::sqlite::{
-    admit_sqlite_source_in_tx, decode_sqlite_cell, map_sqlite_err, query_sqlite_source_in_tx,
+    SqliteConn, SqliteOpenMode, decode_sqlite_cell, map_sqlite_err, query_sqlite_source_in_tx,
     verify_sqlite_table_lock_for_upsert, verify_sqlite_table_lock_with_covered,
 };
-use crate::db::sqlite_ext::query_sqlite_sql_group_in_tx;
 use crate::db::{DbBinding, quote_pg_table_ref, quote_sql_ident};
-use crate::ffi::{SqliteConn, SqliteOpenMode, StepResult};
 use crate::formats::fs_safe::{FileIdentity, resolve_host_sqlite_path};
 use crate::plan::SqlGroup;
+use crate::runtime::versions::{InputVersion, hash_sqlite_db_files};
 use crate::vm::batch::ColumnBatch;
 use crate::vm::stream::PushFlow;
 use dana_core::host::lock::{EntryLock, NativeType};
-use dana_core::ir::{Field, Payload, ScalarTy, Source, Value};
+use dana_core::ir::{Adapter, Field, Payload, Program, ScalarTy, Source, Value};
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, btree_map::Entry};
 use std::path::PathBuf;
@@ -248,6 +247,12 @@ impl DbReadSessions {
             .map_err(|_| "re-entrant database read session borrow".to_owned())?;
         let session = session(&mut guard, target.conn_name, target.binding)?;
         let ids = session.ensure_verified(target.conn_name, &[(target.table, target.lock)])?;
+        let pg_has_inherited_children = ids.first().is_some_and(|id| {
+            matches!(
+                id,
+                DbSourceIdentity::Postgres(pg_id) if pg_id.has_inherited_children
+            )
+        });
         if let Some(id) = ids.into_iter().next() {
             self.record_source_identity(id, source_idx, target.table)?;
         }
@@ -258,7 +263,7 @@ impl DbReadSessions {
             .contains(&source_idx);
         let can_cancel = already_admitted
             || (matches!(session, ReadSession::Postgres { .. })
-                && !pg_table_needs_admission(source, target.lock));
+                && !pg_table_needs_admission(source, target.lock, pg_has_inherited_children));
         let mut gated = |batch: ColumnBatch| -> Result<PushFlow, String> {
             let flow = on_batch(batch)?;
             Ok(if can_cancel { flow } else { PushFlow::Continue })
@@ -293,14 +298,14 @@ impl DbReadSessions {
             .map_err(|_| "re-entrant database read session borrow".to_owned())?;
         let session = session(&mut guard, conn_name, binding)?;
         let ids = session.ensure_verified(conn_name, locks)?;
-        for ((table, source_idx), id) in group.tables.iter().zip(ids) {
-            self.record_source_identity(id, *source_idx, table)?;
+        for ((table, source_idx), id) in group.tables.iter().zip(&ids) {
+            self.record_source_identity(id.clone(), *source_idx, table)?;
         }
         let mut admitted = self
             .admitted
             .try_borrow_mut()
             .map_err(|_| "re-entrant database admission borrow".to_owned())?;
-        for (idx, (table, source_idx)) in group.tables.iter().enumerate() {
+        for (idx, ((table, source_idx), id)) in group.tables.iter().zip(&ids).enumerate() {
             if admitted.contains(source_idx) {
                 continue;
             }
@@ -311,14 +316,15 @@ impl DbReadSessions {
                 .get(idx)
                 .map(|(_, lock)| *lock)
                 .ok_or_else(|| "SQL group missing table lock".to_owned())?;
-            match session {
-                ReadSession::Sqlite { conn, .. } => {
-                    admit_sqlite_source_in_tx(conn, table, source)?;
+            match (&mut *session, id) {
+                (ReadSession::Sqlite { .. }, _) => {
+                    return Err("SQLite SQL pushdown is not supported".to_owned());
                 }
-                ReadSession::Postgres { client, .. } => {
-                    if pg_table_needs_admission(source, lock) {
-                        admit_postgres_source_in_tx(client, table, source)?;
-                    }
+                (ReadSession::Postgres { client, .. }, DbSourceIdentity::Postgres(pg_id)) => {
+                    admit_postgres_source_fast_in_tx(client, table, lock, pg_id, source)?;
+                }
+                _ => {
+                    return Err("mismatched database session and table identity".to_owned());
                 }
             }
             admitted.insert(*source_idx);
@@ -339,13 +345,98 @@ impl DbReadSessions {
             Ok(PushFlow::Continue)
         };
         match session {
-            ReadSession::Sqlite { conn, .. } => {
-                query_sqlite_sql_group_in_tx(conn, group, &mut gated)
-            }
+            ReadSession::Sqlite { .. } => Err("SQLite SQL pushdown is not supported".to_owned()),
             ReadSession::Postgres { client, .. } => {
                 query_postgres_sql_group_in_tx(client, group, &mut gated)
             }
         }
+    }
+
+    pub fn collect_input_versions(
+        &self,
+        program: &Program,
+        db_resolved: &BTreeMap<String, (DbBinding, Option<FileIdentity>)>,
+    ) -> Result<Vec<InputVersion>, String> {
+        let ids = self
+            .source_identities
+            .try_borrow()
+            .map_err(|_| "re-entrant database source identity borrow".to_owned())?;
+        let mut sessions = self
+            .sessions
+            .try_borrow_mut()
+            .map_err(|_| "re-entrant database read session borrow".to_owned())?;
+        let mut versions = Vec::new();
+        let mut seen = BTreeSet::new();
+        for (id, source_idx) in ids.iter() {
+            if !seen.insert(*source_idx) {
+                continue;
+            }
+            let Some(source) = program.sources.get(*source_idx) else {
+                continue;
+            };
+            let Adapter::Db(conn, table) = &source.ty.0 else {
+                continue;
+            };
+            let Some((binding, _)) = db_resolved.get(conn) else {
+                continue;
+            };
+            let sess = session(&mut sessions, conn, binding)?;
+            match (sess, id, binding) {
+                (ReadSession::Sqlite { conn: sconn, .. }, _, DbBinding::SqlitePath(db_path)) => {
+                    let file_hash = hash_sqlite_db_files(db_path)?;
+                    sconn.set_read_authorizer(false).map_err(map_sqlite_err)?;
+                    let sv_res = (|| -> Result<i64, String> {
+                        let mut stmt = sconn
+                            .prepare("PRAGMA schema_version")
+                            .map_err(map_sqlite_err)?;
+                        let mut rows = stmt.query();
+                        let row = rows
+                            .next_row()
+                            .map_err(map_sqlite_err)?
+                            .ok_or_else(|| "PRAGMA schema_version returned no row".to_owned())?;
+                        Ok(row.column_int64(0))
+                    })();
+                    let _ = sconn.set_read_authorizer(true);
+                    let schema_version = sv_res?;
+                    versions.push(InputVersion::Db {
+                        conn: conn.clone(),
+                        table: table.clone(),
+                        identity: format!("sqlite:{file_hash}"),
+                        snapshot: format!("schema_version={schema_version}"),
+                    });
+                }
+                (ReadSession::Postgres { client, .. }, DbSourceIdentity::Postgres(pg_id), _) => {
+                    let cluster = match &pg_id.cluster {
+                        PgClusterId::SystemIdentifier(s) => s.as_str(),
+                        PgClusterId::Unknown => "unknown",
+                    };
+                    let mut snap: Option<String> = None;
+                    let _ = client.query_rows_text(
+                        "SELECT pg_current_snapshot()::text",
+                        &[],
+                        |_fields, cells| {
+                            if snap.is_none()
+                                && let Some(Some(bytes)) = cells.first()
+                                && let Ok(s) = std::str::from_utf8(bytes)
+                            {
+                                snap = Some(s.to_owned());
+                            }
+                            Ok(())
+                        },
+                    )?;
+                    let snap =
+                        snap.ok_or_else(|| "failed to read pg_current_snapshot()".to_owned())?;
+                    versions.push(InputVersion::Db {
+                        conn: conn.clone(),
+                        table: table.clone(),
+                        identity: format!("pg:{cluster}:{}:{}", pg_id.db_oid, pg_id.rel_oid),
+                        snapshot: snap,
+                    });
+                }
+                _ => {}
+            }
+        }
+        Ok(versions)
     }
 
     pub fn verify_upsert_target(
@@ -403,10 +494,11 @@ impl DbReadSessions {
                 let sql = format!("SELECT {} FROM {qtbl}", cols_quoted.join(", "));
                 let mut stmt = conn.prepare(&sql).map_err(map_sqlite_err)?;
                 let mut rows = Vec::new();
-                while stmt.step().map_err(map_sqlite_err)? == StepResult::Row {
+                let mut qrows = stmt.query();
+                while let Some(qrow) = qrows.next_row().map_err(map_sqlite_err)? {
                     let mut row = Vec::with_capacity(tys.len());
                     for (ci, (f, &ty)) in fields.iter().zip(&tys).enumerate() {
-                        let p = decode_sqlite_cell(&stmt, ci, &f.name, ty)?;
+                        let p = decode_sqlite_cell(&qrow, ci, &f.name, ty)?;
                         if !Value(ty, p.clone()).valid() {
                             return Err(format!(
                                 "SQLite column '{table}.{}' value out of Dana domain",
@@ -437,7 +529,14 @@ impl DbReadSessions {
     }
 }
 
-fn pg_table_needs_admission(source: &Source, lock: &EntryLock) -> bool {
+fn pg_table_needs_admission(
+    source: &Source,
+    lock: &EntryLock,
+    has_inherited_children: bool,
+) -> bool {
+    if !source.keys.is_empty() && has_inherited_children {
+        return true;
+    }
     for col in &source.columns {
         if col.predicate.is_some() {
             return true;
@@ -453,6 +552,8 @@ fn pg_table_needs_admission(source: &Source, lock: &EntryLock) -> bool {
                 | NativeType::Boolean
                 | NativeType::Text
                 | NativeType::TextSized(_)
+                | NativeType::Bpchar
+                | NativeType::BpcharSized(_)
                 | NativeType::Uuid
                 | NativeType::Bytea
         );
@@ -495,6 +596,9 @@ mod tests {
             db_oid,
             rel_oid,
             covered_oids: covered.iter().copied().collect(),
+            has_inherited_children: false,
+            interval_cols: BTreeSet::new(),
+            validated_checks: BTreeSet::new(),
         }
     }
 

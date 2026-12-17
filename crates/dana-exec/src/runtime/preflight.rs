@@ -1,7 +1,6 @@
 #![forbid(unsafe_code)]
 
 use crate::db::{DbBinding, is_postgres_uri, parse_postgres_uri, split_pg_table_ref};
-use crate::ffi::SecretBuf;
 use crate::formats::compress::{CompressionKind, StreamDecoder};
 use crate::formats::csv::stream_csv_source;
 use crate::formats::fs_safe::{
@@ -13,6 +12,7 @@ use crate::formats::{FileFormat, StreamSinks, detect_file_format};
 use crate::runtime::args::{
     RunConfig, collect_env_bindings, collect_env_secrets, lookup_env_binding, lookup_env_secret,
 };
+use crate::secret::SecretBuf;
 use crate::vm::batch::{ColumnBatch, DEFAULT_BATCH_SIZE};
 use crate::vm::optimize::ParquetScanOpt;
 use crate::vm::stream::IntoPushFlow;
@@ -21,7 +21,6 @@ use dana_core::ir::fixtures::sink_steps;
 use dana_core::ir::{Adapter, Destination, Op, Program, Source};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
-use std::io::BufReader;
 use std::path::PathBuf;
 use std::rc::Rc;
 
@@ -29,6 +28,7 @@ pub(super) struct PreparedResources {
     pub(super) fs_host: Option<HostFs>,
     pub(super) db_resolved: BTreeMap<String, (DbBinding, Option<FileIdentity>)>,
     pub(super) secrets: BTreeMap<String, Rc<SecretBuf>>,
+    pub(super) file_ids: BTreeSet<FileIdentity>,
 }
 
 fn live_sources(program: &Program, active: &BTreeSet<usize>) -> BTreeSet<usize> {
@@ -191,6 +191,7 @@ pub(super) fn prepare_resources(
         }
     }
 
+    let mut file_ids: BTreeSet<FileIdentity> = read_ids.clone();
     if preview {
         if let Some(ref host) = fs_host {
             let mut write_paths: BTreeSet<PathBuf> = BTreeSet::new();
@@ -207,6 +208,7 @@ pub(super) fn prepare_resources(
                     if !write_paths.insert(existing_path) || !write_ids.insert(existing_id) {
                         return Err(format!("multiple file sinks alias the same file '{rel}'"));
                     }
+                    file_ids.insert(existing_id);
                 }
             }
         }
@@ -229,10 +231,11 @@ pub(super) fn prepare_resources(
                 if !write_paths.insert(dest_path) {
                     return Err(format!("multiple file sinks target the same path '{rel}'"));
                 }
-                if let Some(id) = maybe_id
-                    && !write_ids.insert(id)
-                {
-                    return Err(format!("multiple file sinks alias the same file '{rel}'"));
+                if let Some(id) = maybe_id {
+                    if !write_ids.insert(id) {
+                        return Err(format!("multiple file sinks alias the same file '{rel}'"));
+                    }
+                    file_ids.insert(id);
                 }
             }
         }
@@ -242,6 +245,7 @@ pub(super) fn prepare_resources(
         fs_host,
         db_resolved,
         secrets,
+        file_ids,
     })
 }
 
@@ -371,7 +375,7 @@ fn resolve_db_bindings(
                     read_ids.insert(pw_id);
                     read_paths.insert(pw_path.clone());
                 }
-                db_resolved.insert(conn.clone(), (DbBinding::PostgresUri(uri), None));
+                db_resolved.insert(conn.clone(), (DbBinding::PostgresUri(Box::new(uri)), None));
             }
         }
     }
@@ -469,8 +473,7 @@ where
             stream_jsonl_source(file, source, DEFAULT_BATCH_SIZE, sinks)
         }
         FileFormat::Parquet => {
-            let mut br = BufReader::with_capacity(256 * 1024, file);
-            stream_parquet_source(&mut br, source, opt.projected_source_cols.as_deref(), sinks)
+            stream_parquet_source(file, source, opt.projected_source_cols.as_deref(), sinks)
         }
     }
 }

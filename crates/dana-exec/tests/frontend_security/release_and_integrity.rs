@@ -5,10 +5,10 @@ use dana_core::frontend::json::{self, Json};
 use dana_core::frontend::{check_source, check_source_with_export};
 use dana_core::host::{lock::parse_lock, policy::parse_policy};
 use dana_core::ir::{Code, check};
-use dana_exec::ffi::{SqliteConn, SqliteOpenMode};
+use dana_exec::db::sqlite::{SqliteConn, SqliteOpenMode};
 use dana_exec::formats::parquet::ParquetCompression;
 use dana_exec::runtime::explain::{explain_source, explain_source_json};
-use dana_exec::runtime::{RunConfig, run_with_config};
+use dana_exec::runtime::{DurabilityConfig, RunConfig, run_with_config};
 use std::collections::BTreeMap;
 use std::fs;
 
@@ -82,7 +82,7 @@ sink out_b = file(\"out_b.csv\", allows: []) from pb
              allow export file \"out_b.csv\" [pii]\n\
              allow write file \"pub_dst.csv\" [pii]\n\
              allow export file \"pub_dst.csv\" [pii]\n\
-             allow release \"{dig}\" \"release_a\" [pii]\n"
+             allow release \"{dig}\" sink out_a plan 1 \"release_a\" [pii]\n"
         )
         .as_bytes(),
     )
@@ -127,7 +127,7 @@ sink out_b = file(\"pub_dst.csv\", private: true, allows: [pii]) from pb
              allow export file \"out_a.csv\" [pii]\n\
              allow write file \"pub_dst.csv\" [pii]\n\
              allow export file \"pub_dst.csv\" [pii]\n\
-             allow release \"{dig_lock}\" \"release_a\" [pii]\n"
+             allow release \"{dig_lock}\" sink out_a plan 1 \"release_a\" [pii]\n"
         )
         .as_bytes(),
     )
@@ -176,7 +176,7 @@ sink std_b = stdout from pb
         format!(
             "allow read db Store \"a\" [pii]\n\
              allow read db Store \"b\" []\n\
-             allow release \"{std_dig}\" \"release_a\" [pii]\n"
+             allow release \"{std_dig}\" sink std_a plan 1 \"release_a\" [pii]\n"
         )
         .as_bytes(),
     )
@@ -223,6 +223,15 @@ sink std_b = stdout from pb
     dbs.insert("Store".to_owned(), db_path.to_string_lossy().into_owned());
     let std_file = dir.join("std.dana");
     fs::write(&std_file, src_stdout).map_err(|e| e.to_string())?;
+    let ledger_dir = dir.join("c1_ledger");
+    fs::create_dir_all(&ledger_dir).map_err(|e| e.to_string())?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&ledger_dir, fs::Permissions::from_mode(0o700))
+            .map_err(|e| e.to_string())?;
+    }
+    let ledger_path = ledger_dir.join("dana.ledger");
     let cfg = RunConfig {
         file: std_file,
         policy: pol_std,
@@ -233,6 +242,10 @@ sink std_b = stdout from pb
         params: BTreeMap::new(),
         allow_export: true,
         parquet_compression: ParquetCompression::Uncompressed,
+        durability: DurabilityConfig {
+            ledger: Some(ledger_path.clone()),
+            ..DurabilityConfig::default()
+        },
     };
     let out = run_with_config(&cfg)?;
     assert!(out.contains("101"), "released sink A missing: {out}");
@@ -277,7 +290,7 @@ test \"touches dead\" {
         format!(
             "allow read db Store \"a\" [pii]\n\
              allow read db Store \"b\" []\n\
-             allow release \"{dead_dig}\" \"release_dead\" [pii]\n"
+             allow release \"{dead_dig}\" plan 2 \"release_dead\" [pii]\n"
         )
         .as_bytes(),
     )
@@ -296,6 +309,10 @@ test \"touches dead\" {
         params: BTreeMap::new(),
         allow_export: true,
         parquet_compression: ParquetCompression::Uncompressed,
+        durability: DurabilityConfig {
+            ledger: Some(ledger_path),
+            ..DurabilityConfig::default()
+        },
     };
     let out_dead = run_with_config(&dead_cfg)?;
     assert_eq!(out_dead, "ok\n");
@@ -409,5 +426,177 @@ sink out = file(\"out.csv\", sanitize_formulas: true, allows: []) from p
 ";
     check_source(opt_sanitized_src.as_bytes(), &policy, Some(&lock))
         .map_err(|d| d.render(Some(opt_sanitized_src)))?;
+    Ok(())
+}
+
+#[test]
+fn slice2a_per_sink_release_targeting_and_shared_plan_anti_piggyback() -> Result<(), String> {
+    let lock = parse_lock(
+        b"database Store sqlite\n\
+          table \"people\" {\n\
+            row [pii]\n\
+            order []\n\
+            id: bigint [pii, person_id]\n\
+            dept: text [trusted]\n\
+            val: bigint [ferpa]\n\
+            key(.id)\n\
+          }\n",
+    )
+    .map_err(|e| e.to_string())?;
+
+    let two_pipelines_src = "\
+schema Person {
+  id: Int [pii]
+  dept: Text
+  val: Int [ferpa]
+  key(.id)
+}
+source people = db(Store, \"people\") as Person
+pipeline pa = people
+  |> group_by(.dept)
+  |> summarize(n: count(), tot: sum(.val))
+  |> suppress_small_groups(min: 5, distinct_by: .id)
+pipeline pb = people
+  |> group_by(.dept)
+  |> summarize(n: count(), tot: sum(.val))
+  |> suppress_small_groups(min: 5, distinct_by: .id)
+sink out_a = stdout from pa
+sink out_b = stdout from pb
+";
+    let read_pol = parse_policy(b"allow read db Store \"people\" [pii, ferpa]\n")
+        .map_err(|e| e.to_string())?;
+    let base_unit = check_source(two_pipelines_src.as_bytes(), &read_pol, Some(&lock))
+        .map_err(|d| d.render(Some(two_pipelines_src)))?;
+    let dig = dana_core::ir::hex(&base_unit.digest);
+    let plan_a = base_unit.program.sinks[0].plan;
+    let plan_b = base_unit.program.sinks[1].plan;
+    assert_ne!(plan_a, plan_b);
+
+    let target_a_pol = parse_policy(
+        format!(
+            "allow read db Store \"people\" [pii, ferpa]\n\
+             allow release \"{dig}\" sink out_a plan {plan_a} \"suppression\" [pii, ferpa]\n"
+        )
+        .as_bytes(),
+    )
+    .map_err(|e| e.to_string())?;
+    let checked_a = check_source(two_pipelines_src.as_bytes(), &target_a_pol, Some(&lock))
+        .map_err(|d| d.render(Some(two_pipelines_src)))?;
+    assert!(
+        checked_a.program.sinks[0].ty.1.fields[1]
+            .label
+            .tags
+            .is_empty(),
+        "approved sink out_a must clear its suppression output"
+    );
+    assert!(
+        !checked_a.program.sinks[1].ty.1.fields[1]
+            .label
+            .tags
+            .is_empty(),
+        "unapproved sink out_b must stay protected even with identical reason"
+    );
+
+    let shared_src = "\
+schema Person {
+  id: Int [pii]
+  dept: Text
+  val: Int [ferpa]
+  key(.id)
+}
+source people = db(Store, \"people\") as Person
+pipeline shared = people
+  |> group_by(.dept)
+  |> summarize(n: count(), tot: sum(.val))
+  |> suppress_small_groups(min: 5, distinct_by: .id)
+sink out_a = stdout from shared
+sink out_b = stdout from shared
+";
+    let shared_base = check_source(shared_src.as_bytes(), &read_pol, Some(&lock))
+        .map_err(|d| d.render(Some(shared_src)))?;
+    let shared_dig = dana_core::ir::hex(&shared_base.digest);
+    let shared_plan = shared_base.program.sinks[0].plan;
+
+    let half_pol = parse_policy(
+        format!(
+            "allow read db Store \"people\" [pii, ferpa]\n\
+             allow release \"{shared_dig}\" sink out_a plan {shared_plan} \"suppression\" [pii]\n"
+        )
+        .as_bytes(),
+    )
+    .map_err(|e| e.to_string())?;
+    let err_half = must_err(
+        check_source(shared_src.as_bytes(), &half_pol, Some(&lock)),
+        "partial sink approval on shared release plan must fail closed",
+    )?;
+    assert_eq!(err_half.code, "E0201", "{}", err_half.message);
+    assert!(err_half.message.contains("out_b"), "{}", err_half.message);
+
+    let unattached_pol = parse_policy(
+        format!(
+            "allow read db Store \"people\" [pii, ferpa]\n\
+             allow release \"{shared_dig}\" plan {shared_plan} \"suppression\" [pii]\n"
+        )
+        .as_bytes(),
+    )
+    .map_err(|e| e.to_string())?;
+    let err_unattached = must_err(
+        check_source(shared_src.as_bytes(), &unattached_pol, Some(&lock)),
+        "unattached plan approval on sink-reachable node must fail closed",
+    )?;
+    assert_eq!(err_unattached.code, "E0201", "{}", err_unattached.message);
+
+    let conflict_pol = parse_policy(
+        format!(
+            "allow read db Store \"people\" [pii, ferpa]\n\
+             allow release \"{shared_dig}\" sink out_a plan {shared_plan} \"suppression\" [pii]\n\
+             allow release \"{shared_dig}\" sink out_b plan {shared_plan} \"suppression\" [ferpa]\n"
+        )
+        .as_bytes(),
+    )
+    .map_err(|e| e.to_string())?;
+    let err_conflict = must_err(
+        check_source(shared_src.as_bytes(), &conflict_pol, Some(&lock)),
+        "mismatched grants on shared release plan must fail closed",
+    )?;
+    assert_eq!(err_conflict.code, "E0201", "{}", err_conflict.message);
+
+    let full_shared_pol = parse_policy(
+        format!(
+            "allow read db Store \"people\" [pii, ferpa]\n\
+             allow release \"{shared_dig}\" sink out_a plan {shared_plan} \"suppression\" [pii, ferpa]\n\
+             allow release \"{shared_dig}\" sink out_b plan {shared_plan} \"suppression\" [pii, ferpa]\n"
+        )
+        .as_bytes(),
+    )
+    .map_err(|e| e.to_string())?;
+    let checked_shared = check_source(shared_src.as_bytes(), &full_shared_pol, Some(&lock))
+        .map_err(|d| d.render(Some(shared_src)))?;
+    assert!(
+        checked_shared.program.sinks[0].ty.1.fields[1]
+            .label
+            .tags
+            .is_empty()
+    );
+    assert!(
+        checked_shared.program.sinks[1].ty.1.fields[1]
+            .label
+            .tags
+            .is_empty()
+    );
+
+    let exp_json = explain_source_json(shared_src.as_bytes(), &full_shared_pol, Some(&lock))?;
+    let parsed = json::parse(&exp_json)?;
+    let Some(Json::Array(releases)) = parsed.obj_get("releases") else {
+        return Err("expected releases array in explain json".into());
+    };
+    assert_eq!(releases.len(), 1);
+    assert_eq!(
+        releases[0].obj_get("sinks"),
+        Some(&Json::Array(vec![
+            Json::String("out_a".into()),
+            Json::String("out_b".into()),
+        ]))
+    );
     Ok(())
 }

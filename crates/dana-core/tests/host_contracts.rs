@@ -4,7 +4,7 @@ mod common;
 use common::repo_root;
 use dana_core::host::{
     lock::{DbEngine, NativeType, parse_lock},
-    policy::{Policy, intersect_policies, parse_policy},
+    policy::{BudgetTarget, Policy, ReleaseKey, ReleaseTarget, intersect_policies, parse_policy},
 };
 use dana_core::ir::{Base, Target, Trust};
 use std::collections::BTreeSet;
@@ -99,7 +99,7 @@ allow write file \"out.parquet\" [pii, ferpa]
 allow export file \"out.parquet\" [pii, ferpa]
 allow secret \"hmac_key\"
 allow secret \"other_key\"
-allow release \"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\" \"ops\" coarser [dept, term] [pii, ferpa]
+allow release \"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\" sink report plan 4 \"ops\" coarser [dept, term] [pii, ferpa]
 ",
     )
     .map_err(|e| e.to_string())?;
@@ -111,7 +111,7 @@ forbid manual_declassify
 allow read file \"a.csv\" [pii]
 allow write file \"out.parquet\" [pii, health]
 allow secret \"hmac_key\"
-allow release \"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\" \"ops\" coarser [term] [ferpa]
+allow release \"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\" sink report plan 4 \"ops\" coarser [term] [ferpa]
 ",
     )
     .map_err(|e| e.to_string())?;
@@ -135,10 +135,14 @@ allow release \"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
     assert_eq!(merged.secrets, set(&["hmac_key"]));
     let rel = merged
         .releases
-        .get(&(
-            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".into(),
-            "ops".into(),
-        ))
+        .get(&ReleaseKey {
+            digest: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".into(),
+            target: ReleaseTarget::SinkPlan {
+                sink: "report".into(),
+                plan: 4,
+            },
+            reason: "ops".into(),
+        })
         .ok_or("expected merged release")?;
     assert_eq!(rel.coarser, set(&["term"]));
     assert_eq!(rel.tags, set(&["ferpa"]));
@@ -146,11 +150,11 @@ allow release \"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
     assert_eq!(intersect_policies(&[]), Policy::default());
 
     let pa = parse_policy(
-        b"allow release \"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\" \"suppression\" [pii]\n",
+        b"allow release \"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\" sink report plan 2 \"suppression\" [pii]\n",
     )
     .map_err(|e| e.to_string())?;
     let pb = parse_policy(
-        b"allow release \"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\" \"suppression\" [ferpa]\n",
+        b"allow release \"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\" sink report plan 2 \"suppression\" [ferpa]\n",
     )
     .map_err(|e| e.to_string())?;
     let disjoint = intersect_policies(&[pa, pb]);
@@ -162,8 +166,9 @@ allow release \"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
 fn policy_parser_rejects_malformed_and_duplicate_directives() {
     let digest = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
     let dup_rel = format!(
-        "allow release \"{digest}\" \"audit\" [pii]\nallow release \"{digest}\" \"audit\" [ferpa]\n"
+        "allow release \"{digest}\" sink out plan 1 \"audit\" [pii]\nallow release \"{digest}\" sink out plan 1 \"audit\" [ferpa]\n"
     );
+    let untargeted_rel = format!("allow release \"{digest}\" \"audit\" [pii]\n");
     let cases: &[&[u8]] = &[
         b"min_group_size 0\n",
         b"min_group_size 5\nmin_group_size 6\n",
@@ -174,8 +179,9 @@ fn policy_parser_rejects_malformed_and_duplicate_directives() {
         b"allow read file \"a/./b.csv\" []\n",
         b"allow read file \"a.csv\" [untrusted]\n",
         b"allow secret \"k\"\nallow secret \"k\"\n",
-        b"allow release \"short\" \"why\" []\n",
+        b"allow release \"short\" sink out plan 1 \"why\" []\n",
         dup_rel.as_bytes(),
+        untargeted_rel.as_bytes(),
         b"allow write stdout []\n",
         b"allow https \"example.org\" \"/items\" none []\n",
         b"\xef\xbb\xbfmin_group_size 5\n",
@@ -703,5 +709,72 @@ sink up = db_upsert(Store, "dst_sec_col", key: .id, allows: [secret]) from s
     };
     assert_eq!(err10.code, "E0203");
     assert!(err10.message.contains("row floor"), "err={}", err10.message);
+    Ok(())
+}
+
+#[test]
+fn policy_release_budget_parsing_and_intersection() -> Result<(), String> {
+    let p1 = parse_policy(
+        b"\
+release_budget file \"reports/out.csv\" 10
+release_budget db Warehouse \"summary\" 5
+release_budget stdout 4
+",
+    )
+    .map_err(|e| e.to_string())?;
+    assert_eq!(
+        p1.release_budgets.get(&BudgetTarget::Target(Target::File(
+            "reports/out.csv".into()
+        ))),
+        Some(&10)
+    );
+    assert_eq!(
+        p1.release_budgets.get(&BudgetTarget::Target(Target::Db(
+            "Warehouse".into(),
+            "summary".into()
+        ))),
+        Some(&5)
+    );
+    assert_eq!(p1.release_budgets.get(&BudgetTarget::Stdout), Some(&4));
+
+    let p2 = parse_policy(
+        b"\
+release_budget file \"reports/out.csv\" 3
+release_budget file \"reports/other.csv\" 2
+",
+    )
+    .map_err(|e| e.to_string())?;
+    let merged = intersect_policies(&[p1, p2]);
+    assert_eq!(
+        merged
+            .release_budgets
+            .get(&BudgetTarget::Target(Target::File(
+                "reports/out.csv".into()
+            ))),
+        Some(&3)
+    );
+    assert_eq!(
+        merged
+            .release_budgets
+            .get(&BudgetTarget::Target(Target::File(
+                "reports/other.csv".into()
+            ))),
+        Some(&2)
+    );
+    assert_eq!(
+        merged.release_budgets.get(&BudgetTarget::Target(Target::Db(
+            "Warehouse".into(),
+            "summary".into()
+        ))),
+        Some(&5)
+    );
+    assert_eq!(merged.release_budgets.get(&BudgetTarget::Stdout), Some(&4));
+
+    assert!(parse_policy(b"release_budget stdout 0\n").is_err());
+    assert!(
+        parse_policy(b"release_budget file \"a.csv\" 1\nrelease_budget file \"a.csv\" 2\n")
+            .is_err()
+    );
+    assert!(parse_policy(b"release_budget file \"../escape.csv\" 1\n").is_err());
     Ok(())
 }

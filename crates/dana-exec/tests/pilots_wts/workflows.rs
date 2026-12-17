@@ -2,7 +2,7 @@
 
 use crate::temp::TempDir;
 use dana_core::host::{lock::parse_lock, policy::parse_policy};
-use dana_exec::ffi::{SqliteConn, SqliteOpenMode};
+use dana_exec::db::sqlite::{SqliteConn, SqliteOpenMode};
 use dana_exec::formats::parquet::ParquetCompression;
 use dana_exec::runtime::{RunConfig, run_with_config, run_with_config_opts};
 use dana_exec::vm::fixtures::run_tests;
@@ -131,6 +131,7 @@ test "tpch q1 pricing summary" {
         params: BTreeMap::new(),
         allow_export: false,
         parquet_compression: ParquetCompression::Zstd,
+        durability: Default::default(),
     };
     let csv_out = run_with_config(&cfg)?;
     assert!(
@@ -230,6 +231,7 @@ sink out = stdout from q1
         params: BTreeMap::new(),
         allow_export: false,
         parquet_compression: ParquetCompression::Zstd,
+        durability: Default::default(),
     };
     let pushed = run_with_config_opts(&db_cfg, true)?;
     let vm_only = run_with_config_opts(&db_cfg, false)?;
@@ -383,8 +385,10 @@ sink bad_rows = file("enroll_bad.csv", private: true, sanitize_formulas: true, a
              allow export file \"public_bands.csv\" []\n\
              allow write file \"enroll_bad.csv\" [pii]\n\
              allow export file \"enroll_bad.csv\" [pii]\n\
-             allow release \"{digest}\" \"suppression\" coarser [month] [pii]\n\
-             allow release \"{digest}\" \"shuffle\" [pii]\n"
+             allow release \"{digest}\" sink pub_file plan 7 \"suppression\" coarser [month] [pii]\n\
+             allow release \"{digest}\" sink pub_stdout plan 7 \"suppression\" coarser [month] [pii]\n\
+             allow release \"{digest}\" sink pub_file plan 8 \"shuffle\" [pii]\n\
+             allow release \"{digest}\" sink pub_stdout plan 8 \"shuffle\" [pii]\n"
         ),
     )?;
 
@@ -409,12 +413,22 @@ sink bad_rows = file("enroll_bad.csv", private: true, sanitize_formulas: true, a
         "public release must fail without --allow-export"
     );
 
+    let ledger_dir = dir.path.join("wf_c_ledger");
+    fs::create_dir_all(&ledger_dir)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&ledger_dir, fs::Permissions::from_mode(0o700))?;
+    }
+    let ledger_path = ledger_dir.join("dana.ledger");
     let mut ok_cmd = Command::new(dana_bin());
     clean_env(&mut ok_cmd);
     let ok_out = ok_cmd
         .args([
             "run",
             "--allow-export",
+            "--ledger",
+            &ledger_path.to_string_lossy(),
             "--policy",
             &pol_path.to_string_lossy(),
             "--lock",
