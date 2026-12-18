@@ -114,7 +114,8 @@ fn run_compile_tool(
     params: &BTreeMap<String, String>,
     options: &BTreeMap<String, String>,
 ) -> Result<Json, RpcErr> {
-    let bundle = match cfg.load_workspace_bundle(file_rel) {
+    let include_excerpts = !matches!(tool, CompileTool::Explain);
+    let bundle = match cfg.load_workspace_bundle_with_excerpts(file_rel, include_excerpts) {
         Ok((_, bundle)) => bundle,
         Err(err) => return tool_result(cfg, Err(err), true),
     };
@@ -348,6 +349,15 @@ fn tool_def(name: &str, description: &str, input_schema: Json) -> Json {
         ("name".into(), Json::String(name.to_owned())),
         ("description".into(), Json::String(description.to_owned())),
         ("inputSchema".into(), input_schema),
+        (
+            "annotations".into(),
+            Json::Object(vec![
+                ("readOnlyHint".into(), Json::Bool(true)),
+                ("destructiveHint".into(), Json::Bool(false)),
+                ("idempotentHint".into(), Json::Bool(true)),
+                ("openWorldHint".into(), Json::Bool(false)),
+            ]),
+        ),
     ])
 }
 

@@ -52,18 +52,22 @@ fn host_isolation_rejects_host_files_hardlinks_atomic_rename_and_oversized_files
     for bad_flag in [
         "--allow-export=true",
         "--allow-preview=true",
+        "--show-constants",
+        "--show-constants=true",
         "--root=/tmp",
         "--db=Store=/tmp/a.sqlite",
         "--secret-file=k=/tmp/s.key",
     ] {
+        let Err(err) = parse_mcp_args(&[
+            "--workspace".into(),
+            ws.to_string_lossy().into(),
+            bad_flag.into(),
+        ]) else {
+            return Err(format!("flag must be rejected: {bad_flag}"));
+        };
         assert!(
-            parse_mcp_args(&[
-                "--workspace".into(),
-                ws.to_string_lossy().into(),
-                bad_flag.into(),
-            ])
-            .is_err(),
-            "flag must be rejected: {bad_flag}"
+            err.contains("forbidden on 'dana mcp'"),
+            "expected explicit forbidden error for {bad_flag}, got: {err}"
         );
     }
 
@@ -482,6 +486,106 @@ table \"rec\" {\n  row []\n  order []\n  id: bigint [pii]\n  key(.id)\n}\n";
     let (r2, e2) = extract_tool_text(&resps[2])?;
     assert!(!e2, "check should succeed: {r2}");
     assert!(r2.starts_with("ok (digest: "));
+
+    let _ = fs::remove_dir_all(&dir);
+    Ok(())
+}
+
+#[test]
+fn mcp_explain_masks_validate_pattern_and_rejects_show_constants_argument() -> Result<(), String> {
+    let dir = temp_dir("mcp-mask-pat")?;
+    let ws = dir.join("ws");
+    fs::create_dir_all(&ws).map_err(|e| e.to_string())?;
+    let src = r#"schema Row {
+  code: Text
+}
+source rows = file("rows.csv") as Row
+pipeline clean = rows.ok |> derive(ok_code: validate_pattern(.code, "^[A-Z]{2}-[0-9]{4}$")) |> limit(5)
+sink out = stdout from clean
+"#;
+    fs::write(ws.join("job.dana"), src).map_err(|e| e.to_string())?;
+    fs::write(
+        ws.join("bad_imp.dana"),
+        "import \"missing.dana\" test \"t\" { fake_secret(\"k\", \"CANARY_MCP_IMP_999\") assert 1 == 1 }\n",
+    )
+    .map_err(|e| e.to_string())?;
+    fs::write(
+        ws.join("bad_chk.dana"),
+        "schema Row { code: Text }\nsource rows = file(\"rows.csv\") as Row\nsink out = stdout from rows.ok\ntest \"t\" { fake_secret(\"k\", \"CANARY_MCP_CHK_999\") assert false == 1 }\n",
+    )
+    .map_err(|e| e.to_string())?;
+    let policy = dana_core::host::policy::parse_policy(br#"allow read file "rows.csv" []"#)
+        .map_err(|e| e.to_string())?;
+    let lock = dana_core::host::lock::parse_lock(
+        br#"file "rows.csv" {
+  row []
+  order []
+  code: text []
+}
+"#,
+    )
+    .map_err(|e| e.to_string())?;
+    let cfg = McpConfig::new(ws, policy, Some(lock))?;
+
+    let resps = send_rpc_batch(
+        &cfg,
+        &[
+            r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"explain","arguments":{"file":"job.dana"},"_meta":{"progressToken":"tok-1"}}}"#,
+            r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"explain","arguments":{"file":"job.dana","show_constants":true}}}"#,
+            r#"{"jsonrpc":"2.0","id":3,"method":"tools/list","params":{"_meta":{"trace":"1"}}}"#,
+            r#"{"jsonrpc":"2.0","id":4,"method":"ping","params":{"_meta":{}}}"#,
+            r#"{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"explain","arguments":{"file":"job.dana"},"_meta":"bad"}}"#,
+            r#"{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"explain","arguments":{"file":"job.dana"},"_meta":null}}"#,
+            r#"{"jsonrpc":"2.0","id":7,"method":"initialize","params":{"_meta":123}}"#,
+            r#"{"jsonrpc":"2.0","id":8,"method":"ping","params":{"_meta":null}}"#,
+            r#"{"jsonrpc":"2.0","id":9,"method":"tools/call","params":{"name":"explain","arguments":{"file":"bad_imp.dana"}}}"#,
+            r#"{"jsonrpc":"2.0","id":10,"method":"tools/call","params":{"name":"explain","arguments":{"file":"bad_chk.dana"}}}"#,
+        ],
+    )?;
+    assert_eq!(resps.len(), 10);
+    let (txt, is_err) = extract_tool_text(&resps[0])?;
+    assert!(!is_err, "explain failed: {txt}");
+    assert!(txt.contains("validate_pattern(.code, <Text>)"), "{txt}");
+    assert!(txt.contains(r#""constants":"masked""#), "{txt}");
+    assert!(!txt.contains("^[A-Z]{2}-[0-9]{4}$"), "{txt}");
+    assert!(!txt.contains("n=5"), "{txt}");
+
+    let err = resps[1].obj_get("error").ok_or("expected JSON-RPC error")?;
+    assert_eq!(err.obj_get("code"), Some(&Json::Number("-32602".into())));
+    let list_res = resps[2]
+        .obj_get("result")
+        .ok_or("tools/list with _meta must succeed")?;
+    let Some(Json::Array(tools)) = list_res.obj_get("tools") else {
+        return Err("missing tools array".into());
+    };
+    assert_eq!(tools.len(), 6);
+    for tool in tools {
+        let ann = tool
+            .obj_get("annotations")
+            .ok_or("missing tool annotations")?;
+        assert_eq!(ann.obj_get("readOnlyHint"), Some(&Json::Bool(true)));
+        assert_eq!(ann.obj_get("destructiveHint"), Some(&Json::Bool(false)));
+        assert_eq!(ann.obj_get("openWorldHint"), Some(&Json::Bool(false)));
+    }
+    assert!(
+        resps[3].obj_get("result").is_some(),
+        "ping with _meta must succeed"
+    );
+    for idx in [4usize, 5, 6, 7] {
+        let bad_meta = resps[idx]
+            .obj_get("error")
+            .ok_or("expected non-object _meta error")?;
+        assert_eq!(
+            bad_meta.obj_get("code"),
+            Some(&Json::Number("-32602".into()))
+        );
+    }
+    let (imp_txt, imp_err) = extract_tool_text(&resps[8])?;
+    assert!(imp_err, "missing import explain must fail: {imp_txt}");
+    assert!(!imp_txt.contains("CANARY_MCP_IMP_999"), "{imp_txt}");
+    let (chk_txt, chk_err) = extract_tool_text(&resps[9])?;
+    assert!(chk_err, "broken fixture explain must fail: {chk_txt}");
+    assert!(!chk_txt.contains("CANARY_MCP_CHK_999"), "{chk_txt}");
 
     let _ = fs::remove_dir_all(&dir);
     Ok(())
