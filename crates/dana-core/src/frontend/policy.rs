@@ -90,7 +90,9 @@ pub fn verify_destination_locks(
             }
             Destination::File(path, _, _) => {
                 if let Some(lk) = lock
-                    && let Some(dest_lock) = lk.lookup_file(path)
+                    && let Some(dest_lock) = lk
+                        .lookup_file_checked(path)
+                        .map_err(|msg| Diagnostic::new("E0203", dest_span, msg))?
                 {
                     let tgt = Target::File(path.clone());
                     if !dest_lock_visible_to_grants(&checked.context, &tgt, dest_lock) {
@@ -174,7 +176,9 @@ pub fn verify_destination_locks(
                     .with_hint("add sanitize_formulas: true on the delimited file sink"));
                 }
                 if let Some(lk) = lock
-                    && let Some(dest_lock) = lk.lookup_file(path)
+                    && let Some(dest_lock) = lk
+                        .lookup_file_checked(path)
+                        .map_err(|msg| Diagnostic::new("E0203", dest_span, msg))?
                 {
                     check_locked_file_sink(p, s, path, &outcome, job_ctrl, dest_lock, span)?;
                 }
@@ -671,7 +675,12 @@ fn check_persisted_columns(
                 ),
             ));
         }
-        if !col_lock.non_additive && f.grain.risk != Risk::Current {
+        let is_unique_dest_key = f.grain.risk == Risk::FannedOut
+            && dest_lock
+                .keys
+                .iter()
+                .any(|k| k.len() == 1 && k[0] == f.name && input.grain.covers(k));
+        if !col_lock.non_additive && f.grain.risk != Risk::Current && !is_unique_dest_key {
             return Err(Diagnostic::new(
                 "E0203",
                 span,

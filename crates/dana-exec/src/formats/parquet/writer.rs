@@ -2,6 +2,7 @@
 
 use super::ParquetCompression;
 use crate::vm::batch::{Column, ColumnBatch, ColumnBuilder, ColumnData};
+use crate::vm::budget::{MemoryReservation, VmMemoryBudget};
 use dana_core::ir::{Base, Field};
 use parquet::basic::{ConvertedType, LogicalType, Repetition, TimeUnit, Type as PhysicalType};
 use parquet::data_type::{
@@ -23,10 +24,22 @@ pub struct ParquetWriter<W: Write + Send> {
     builders: Vec<ColumnBuilder>,
     cur_rows: usize,
     cur_bytes: usize,
+    rg_max_bytes: usize,
+    init_cap: usize,
+    mem: MemoryReservation,
 }
 
 impl<W: Write + Send> ParquetWriter<W> {
     pub fn new(writer: W, fields: Vec<Field>, compression: ParquetCompression) -> io::Result<Self> {
+        Self::new_budgeted(writer, fields, compression, &VmMemoryBudget::default())
+    }
+
+    pub fn new_budgeted(
+        writer: W,
+        fields: Vec<Field>,
+        compression: ParquetCompression,
+        budget: &VmMemoryBudget,
+    ) -> io::Result<Self> {
         let schema = build_schema(&fields)?;
         let props = Arc::new(
             WriterProperties::builder()
@@ -39,16 +52,19 @@ impl<W: Write + Send> ParquetWriter<W> {
         );
         let pq_writer = SerializedFileWriter::new(writer, schema, props)
             .map_err(|e| io::Error::other(format!("Parquet writer init failed: {e}")))?;
-        let builders = fields
-            .iter()
-            .map(|f| ColumnBuilder::new(f.ty, ROW_GROUP_MAX_ROWS.min(4096)))
-            .collect();
+        let rg_max_bytes = ROW_GROUP_MAX_BYTES.min(budget.limit_bytes() / 4).max(1);
+        let init_cap = ROW_GROUP_MAX_ROWS
+            .min(256)
+            .min((rg_max_bytes / (fields.len().max(1) * 32)).max(16));
         Ok(Self {
             writer: pq_writer,
             fields,
-            builders,
+            builders: Vec::new(),
             cur_rows: 0,
             cur_bytes: 0,
+            rg_max_bytes,
+            init_cap,
+            mem: budget.reservation(),
         })
     }
 
@@ -56,19 +72,37 @@ impl<W: Write + Send> ParquetWriter<W> {
         if batch.is_empty() {
             return Ok(());
         }
-        let mut row_start = 0usize;
-        while row_start < batch.len {
-            let space_rows = ROW_GROUP_MAX_ROWS.saturating_sub(self.cur_rows).max(1);
-            let take = (batch.len - row_start).min(space_rows);
-            for r in row_start..row_start + take {
-                for (b, col) in self.builders.iter_mut().zip(&batch.cols) {
-                    b.push_cell_from(col, r);
-                }
-                self.cur_rows += 1;
-                self.cur_bytes += estimate_row_bytes(batch, r);
+        for r in 0..batch.len {
+            let row_bytes = estimate_row_bytes(batch, r).max(1);
+            if self.cur_rows > 0
+                && (self.cur_rows >= ROW_GROUP_MAX_ROWS
+                    || self.cur_bytes.saturating_add(row_bytes) > self.rg_max_bytes)
+            {
+                self.flush_row_group()?;
             }
-            row_start += take;
-            if self.cur_rows >= ROW_GROUP_MAX_ROWS || self.cur_bytes >= ROW_GROUP_MAX_BYTES {
+            if let Err(err) = self.mem.reserve(row_bytes) {
+                if self.cur_rows > 0 {
+                    self.flush_row_group()?;
+                    self.mem
+                        .reserve(row_bytes)
+                        .map_err(|e| io::Error::other(e.into_message()))?;
+                } else {
+                    return Err(io::Error::other(err.into_message()));
+                }
+            }
+            if self.builders.is_empty() {
+                self.builders = self
+                    .fields
+                    .iter()
+                    .map(|f| ColumnBuilder::new(f.ty, self.init_cap))
+                    .collect();
+            }
+            for (b, col) in self.builders.iter_mut().zip(&batch.cols) {
+                b.push_cell_from(col, r);
+            }
+            self.cur_rows += 1;
+            self.cur_bytes = self.cur_bytes.saturating_add(row_bytes);
+            if self.cur_rows >= ROW_GROUP_MAX_ROWS || self.cur_bytes >= self.rg_max_bytes {
                 self.flush_row_group()?;
             }
         }
@@ -77,14 +111,15 @@ impl<W: Write + Send> ParquetWriter<W> {
 
     pub fn flush_row_group(&mut self) -> io::Result<()> {
         if self.cur_rows == 0 {
+            self.builders.clear();
+            self.mem.clear();
             return Ok(());
         }
-        let fresh = self
-            .fields
-            .iter()
-            .map(|f| ColumnBuilder::new(f.ty, ROW_GROUP_MAX_ROWS.min(4096)))
-            .collect();
-        let finished = std::mem::replace(&mut self.builders, fresh);
+        let encode_overhead = self.cur_bytes;
+        self.mem
+            .reserve(encode_overhead)
+            .map_err(|e| io::Error::other(e.into_message()))?;
+        let finished = std::mem::take(&mut self.builders);
         let cols: Vec<Column> = finished.into_iter().map(ColumnBuilder::finish).collect();
         self.cur_rows = 0;
         self.cur_bytes = 0;
@@ -188,6 +223,8 @@ impl<W: Write + Send> ParquetWriter<W> {
         rg_writer
             .close()
             .map_err(|e| io::Error::other(format!("Parquet row group close failed: {e}")))?;
+        drop(cols);
+        self.mem.clear();
         Ok(())
     }
 
@@ -260,11 +297,11 @@ fn build_schema(fields: &[Field]) -> io::Result<TypePtr> {
 fn estimate_row_bytes(batch: &ColumnBatch, row: usize) -> usize {
     let mut bytes = 0usize;
     for col in &batch.cols {
-        if !col.is_valid(row) {
-            bytes += 1;
-            continue;
+        if col.ty.nullable || col.validity.is_some() {
+            bytes = bytes.saturating_add(1);
         }
-        bytes += match &col.data {
+        let valid = col.is_valid(row);
+        let slot = match &col.data {
             ColumnData::Int(_)
             | ColumnData::Float(_)
             | ColumnData::Timestamp(_)
@@ -272,9 +309,24 @@ fn estimate_row_bytes(batch: &ColumnBatch, row: usize) -> usize {
             ColumnData::Decimal(_) => 16,
             ColumnData::Date(_) => 4,
             ColumnData::Bool(_) => 1,
-            ColumnData::Text { .. } => col.data.text_at(row).map_or(0, str::len) + 4,
-            ColumnData::Bytes { .. } => col.data.bytes_at(row).map_or(0, <[u8]>::len) + 4,
+            ColumnData::Text { .. } => {
+                std::mem::size_of::<usize>()
+                    + if valid {
+                        col.data.text_at(row).map_or(0, str::len)
+                    } else {
+                        0
+                    }
+            }
+            ColumnData::Bytes { .. } => {
+                std::mem::size_of::<usize>()
+                    + if valid {
+                        col.data.bytes_at(row).map_or(0, <[u8]>::len)
+                    } else {
+                        0
+                    }
+            }
         };
+        bytes = bytes.saturating_add(slot);
     }
     bytes
 }

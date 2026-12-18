@@ -16,8 +16,8 @@
 %token RENAME REPLACE ROLLING_MEAN ROUND_TO ROW_NUMBER RUNNING_SUM SANITIZE_FORMULAS SCHEMA SECRET
 %token SELECT SEMI_JOIN SHUFFLE SINK SLICE SORT SOURCE SPLIT START STARTS_WITH STDDEV STDOUT STR SUM SUMMARIZE
 %token SUPPRESS_SMALL_CELLS SUPPRESS_SMALL_GROUPS TABLE TABLETYPE TAG TEST TEXT TIMESTAMP
-%token TO_DECIMAL TRIM TRUE TRY_PARSE_BOOL TRY_PARSE_DATE TRY_PARSE_DECIMAL TRY_PARSE_FLOAT
-%token TRY_PARSE_INT TRY_PARSE_TIMESTAMP UNION UNTRUSTED UPPER VALIDATE_TOKEN VALUES VARIANCE VERSION WHERE
+%token TO_DECIMAL TO_FLOAT TO_INT TRIM TRUE TRY_PARSE_BOOL TRY_PARSE_DATE TRY_PARSE_DECIMAL TRY_PARSE_FLOAT
+%token TRY_PARSE_INT TRY_PARSE_TIMESTAMP UNION UNTRUSTED UPPER VALIDATE_PATTERN VALIDATE_TOKEN VALUES VARIANCE VERSION WHERE
 %token WINDOW YEAR ZERO
 %%
 program: declaration | program declaration;
@@ -26,7 +26,7 @@ declaration:
   | SCHEMA ID '{' schema_body '}'
   | SOURCE name '=' input AS ID
   | PIPELINE name table_params '=' flow
-  | FN name '(' arguments ')' ARROW type '{' expr '}'
+  | FN var_name '(' arguments ')' ARROW type '{' expr '}'
   | SINK name '=' output FROM flow
   | TEST STR '{' fixtures assertions '}'
   | PARAM var_name ':' type param_default
@@ -46,9 +46,9 @@ non_key_name:
   | PERCENTILE | PIVOT_LONGER | PIVOT_WIDER | PRIVATE | PSEUDONYMIZE | QUARANTINE | RANK
   | REASON | REDACT | REJECT | RENAME | REPLACE | ROLLING_MEAN | ROUND_TO | ROW_NUMBER | RUNNING_SUM
   | SANITIZE_FORMULAS | SECRET | SELECT | SEMI_JOIN | SHUFFLE | SLICE | SORT | SPLIT | STARTS_WITH | STDDEV | STDOUT
-  | SUM | SUMMARIZE | SUPPRESS_SMALL_CELLS | SUPPRESS_SMALL_GROUPS | TO_DECIMAL | TRIM
+  | SUM | SUMMARIZE | SUPPRESS_SMALL_CELLS | SUPPRESS_SMALL_GROUPS | TO_DECIMAL | TO_FLOAT | TO_INT | TRIM
   | TRY_PARSE_BOOL | TRY_PARSE_DATE | TRY_PARSE_DECIMAL | TRY_PARSE_FLOAT | TRY_PARSE_INT | TRY_PARSE_TIMESTAMP
-  | UNION | UPPER | VALIDATE_TOKEN | VALUES | VARIANCE | VERSION | WINDOW | YEAR;
+  | UNION | UPPER | VALIDATE_PATTERN | VALIDATE_TOKEN | VALUES | VARIANCE | VERSION | WINDOW | YEAR;
 field_no_key_name: non_key_name | UNTRUSTED;
 var_name:
     ID | ABS | ALLOWS | ANTI_JOIN | ASC | BAD | CEIL | COLUMNS | CONTAINS | COUNT
@@ -85,7 +85,9 @@ arguments: %empty | args;
 args: var_name ':' type | args ',' var_name ':' type;
 input:
     DB '(' ID ',' STR ')'
-  | FILEKW '(' STR file_input_options ')';
+  | FILEKW '(' file_path file_input_options ')';
+file_path: STR | START var_name path_segments FINISH;
+path_segments: %empty | path_segments MIDDLE var_name;
 file_input_options:
     %empty
   | ',' EXTRA_COLUMNS ':' extra_columns_mode;
@@ -97,7 +99,7 @@ clearances: clearance | clearances ',' clearance;
 clearance: conf_name;
 output:
     STDOUT
-  | FILEKW '(' STR file_options ')'
+  | FILEKW '(' file_path file_options ')'
   | DB_UPSERT '(' ID ',' STR ',' KEY ':' col extra_keys ')';
 extra_keys: %empty | ',' col extra_keys | ',' ALLOWS ':' '[' permissions ']';
 file_options: %empty | ',' PRIVATE ':' boolean after_private | ',' SANITIZE_FORMULAS ':' boolean allows | ',' ALLOWS ':' '[' permissions ']';
@@ -160,7 +162,8 @@ primary:
   | if_expr
   | START expr segments FINISH
   | BUCKET '(' expr ',' POS ')' | COARSEN '(' expr ')'
-  | VALIDATE_TOKEN '(' expr ')' | TO_DECIMAL '(' expr ')'
+  | VALIDATE_TOKEN '(' expr ')' | VALIDATE_PATTERN '(' expr ',' STR ')'
+  | TO_DECIMAL '(' expr ')' | TO_INT '(' expr ')' | TO_FLOAT '(' expr ')'
   | TRY_PARSE_INT '(' expr ')' | TRY_PARSE_DECIMAL '(' expr ')' | TRY_PARSE_FLOAT '(' expr ')'
   | TRY_PARSE_BOOL '(' expr ')' | TRY_PARSE_DATE '(' expr ')' | TRY_PARSE_TIMESTAMP '(' expr ')';
 if_expr: IF expr '{' expr '}' ELSE else_branch;

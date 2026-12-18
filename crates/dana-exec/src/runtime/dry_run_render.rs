@@ -1,10 +1,20 @@
 #![forbid(unsafe_code)]
 
+use crate::db::DbBinding;
+use crate::formats::{ExactKeySet, encode_payload_key};
+use crate::runtime::db_session::DbReadSessions;
 use crate::runtime::dry_run::DryRunUpsertDiff;
+use crate::vm::budget::{MemoryReservation, VmMemoryBudget, payload_bytes, value_row_bytes};
 use crate::vm::fixtures::format_bounded_payload;
+use crate::vm::stream::VmError;
+use dana_core::host::lock::{ColLock, EntryLock};
 use dana_core::host::sanitize_display;
 use dana_core::ir::{Destination, Field, Payload, Sink, TagSet, Trust, Value};
-use dana_core::oracle::observer::{redacted_tags, render as observer_render, untrusted_handle};
+use dana_core::oracle::observer::{
+    StructurePolicy, TableVisibility, redacted_tags, render_row, table_visibility, untrusted_handle,
+};
+use std::cmp::Reverse;
+use std::collections::{BinaryHeap, HashMap};
 use std::fmt::Write as _;
 
 pub(super) const MAX_PREVIEW_ROWS: usize = 50;
@@ -26,20 +36,196 @@ pub(super) struct HumanUpsertDiff {
     pub(super) before_trust: Vec<Trust>,
 }
 
+pub(super) struct UpsertDiffTarget<'a> {
+    pub(super) db_sessions: &'a DbReadSessions,
+    pub(super) binding: &'a DbBinding,
+    pub(super) lock: &'a EntryLock,
+    pub(super) conn: &'a str,
+    pub(super) table: &'a str,
+    pub(super) sink: &'a Sink,
+    pub(super) keys: &'a [String],
+    pub(super) budget: &'a VmMemoryBudget,
+}
+
+pub(super) fn compute_readonly_upsert_diff(
+    target: &UpsertDiffTarget<'_>,
+    incoming: &[Vec<Value>],
+    collect_samples: bool,
+) -> Result<HumanUpsertDiff, String> {
+    let fields = &target.sink.ty.1.fields;
+    let key_indices: Vec<usize> = target
+        .keys
+        .iter()
+        .map(|k| {
+            fields
+                .iter()
+                .position(|f| f.name == *k)
+                .ok_or_else(|| format!("db_upsert key '{k}' missing from sink"))
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+
+    let mut mem = target.budget.reservation();
+    let mut seen_incoming = ExactKeySet::new();
+    let mut kbuf = Vec::new();
+    for r in incoming {
+        kbuf.clear();
+        for &ki in &key_indices {
+            encode_payload_key(&r[ki].1, &mut kbuf);
+        }
+        if !seen_incoming.insert_payloads(key_indices.iter().map(|&ci| &r[ci].1)) {
+            return Err("duplicate key in db_upsert input".into());
+        }
+        mem.reserve(kbuf.len() + 64)
+            .map_err(VmError::into_message)?;
+    }
+
+    let mut existing_by_key: HashMap<Vec<u8>, Vec<Payload>> = HashMap::new();
+    target.db_sessions.stream_table_rows_readonly(
+        target.conn,
+        target.binding,
+        target.table,
+        target.lock,
+        fields,
+        &mut |er| {
+            let mut key = Vec::new();
+            for &ki in &key_indices {
+                encode_payload_key(&er[ki], &mut key);
+            }
+            let bytes = key.len() + er.iter().map(payload_bytes).sum::<usize>() + 64;
+            mem.reserve(bytes).map_err(VmError::into_message)?;
+            if existing_by_key.insert(key, er).is_some() {
+                return Err(format!(
+                    "duplicate key in target database table '{}.{}'",
+                    target.conn, target.table
+                ));
+            }
+            Ok(())
+        },
+    )?;
+
+    let mut inserts = 0usize;
+    let mut updates = 0usize;
+    let mut unchanged = 0usize;
+    let mut samples = Vec::new();
+    for r in incoming {
+        kbuf.clear();
+        for &ki in &key_indices {
+            encode_payload_key(&r[ki].1, &mut kbuf);
+        }
+        match existing_by_key.get(&kbuf) {
+            None => {
+                inserts += 1;
+                if collect_samples && samples.len() < MAX_DIFF_SAMPLES {
+                    mem.reserve(value_row_bytes(r))
+                        .map_err(VmError::into_message)?;
+                    samples.push(UpsertSample::Insert(r.clone()));
+                }
+            }
+            Some(prev) => {
+                let same = prev.len() == r.len() && prev.iter().zip(r).all(|(a, b)| a == &b.1);
+                if same {
+                    unchanged += 1;
+                } else {
+                    updates += 1;
+                    if collect_samples && samples.len() < MAX_DIFF_SAMPLES {
+                        let sample_bytes =
+                            value_row_bytes(r).saturating_add(prev.iter().map(payload_bytes).sum());
+                        mem.reserve(sample_bytes).map_err(VmError::into_message)?;
+                        samples.push(UpsertSample::Update {
+                            before: prev.clone(),
+                            after: r.clone(),
+                        });
+                    }
+                }
+            }
+        }
+    }
+
+    let before_trust: Vec<Trust> = fields
+        .iter()
+        .map(|f| {
+            target
+                .lock
+                .col(&f.name)
+                .map_or(Trust::Untrusted, ColLock::effective_trust)
+                .max(f.label.trust)
+        })
+        .collect();
+
+    Ok(HumanUpsertDiff {
+        summary: DryRunUpsertDiff {
+            inserts,
+            updates,
+            unchanged,
+        },
+        samples,
+        before_trust,
+    })
+}
+
+fn select_canonical_preview_lines(
+    rows: &[Vec<Value>],
+    budget: &VmMemoryBudget,
+    mut format_line: impl FnMut(&[Value]) -> String,
+) -> Result<(Vec<String>, MemoryReservation), String> {
+    let cap = MAX_PREVIEW_ROWS.min(rows.len());
+    let mut largest: BinaryHeap<Reverse<usize>> = BinaryHeap::with_capacity(cap);
+    for row in rows {
+        let line_bytes = format_line(row)
+            .len()
+            .saturating_add(std::mem::size_of::<String>());
+        if largest.len() < MAX_PREVIEW_ROWS {
+            largest.push(Reverse(line_bytes));
+        } else if let Some(&Reverse(smallest_top)) = largest.peek()
+            && line_bytes > smallest_top
+        {
+            let _ = largest.pop();
+            largest.push(Reverse(line_bytes));
+        }
+    }
+    let mut allowance = 0usize;
+    for Reverse(sz) in largest {
+        allowance = allowance
+            .checked_add(sz)
+            .ok_or_else(|| "memory limit exceeded (canonical preview size overflow)".to_owned())?;
+    }
+    let mut mem = budget.reservation();
+    mem.reserve(allowance).map_err(VmError::into_message)?;
+
+    let mut heap: BinaryHeap<String> = BinaryHeap::with_capacity(cap);
+    for row in rows {
+        let line = format_line(row);
+        if heap.len() < MAX_PREVIEW_ROWS {
+            heap.push(line);
+        } else if let Some(top) = heap.peek()
+            && line < *top
+        {
+            let _ = heap.pop();
+            heap.push(line);
+        }
+    }
+    Ok((heap.into_sorted_vec(), mem))
+}
+
 pub(super) fn render_sink_preview_bounded(
     sink: &Sink,
     rows: &[Vec<Value>],
     total_rows: usize,
     clearance: &TagSet,
     diff: Option<&DryRunUpsertDiff>,
-) -> String {
+    budget: &VmMemoryBudget,
+) -> Result<String, String> {
     let mut out = String::new();
     let _ = writeln!(out, "== {} ==", sanitize_display(&sink.name));
-    let owned_rows = rows.to_vec();
-    let Some(rendered_rows) = observer_render(&sink.ty.1, &owned_rows, clearance, true) else {
+    if !sink.ty.1.outcome.within(clearance) {
         out.push_str("[WITHHELD]\n");
-        return out;
-    };
+        return Ok(out);
+    }
+    let visibility = table_visibility(&sink.ty.1, clearance, StructurePolicy::EnforceUntrusted);
+    if visibility == TableVisibility::Withhold {
+        out.push_str("[WITHHELD]\n");
+        return Ok(out);
+    }
     let diff_allowed = sink.ty.1.fields.iter().all(|f| f.label.within(clearance))
         && sink.ty.1.membership.within(clearance)
         && sink.ty.1.membership.trust == Trust::Trusted
@@ -54,9 +240,25 @@ pub(super) fn render_sink_preview_bounded(
     } else if matches!(sink.ty.0, Destination::DbUpsert(..)) {
         out.push_str("diff: [WITHHELD]\n");
     }
-    let display_total = total_rows.max(rendered_rows.len());
+    let display_total = total_rows.max(rows.len());
     let _ = writeln!(out, "rows: {display_total}");
-    for line in rendered_rows.iter().take(MAX_PREVIEW_ROWS) {
+    let (lines, _render_mem) = if visibility == TableVisibility::CanonicalSort {
+        select_canonical_preview_lines(rows, budget, |row| {
+            render_row(&sink.ty.1, row, clearance, true)
+        })?
+    } else {
+        let mut render_mem = budget.reservation();
+        let mut out_lines = Vec::with_capacity(MAX_PREVIEW_ROWS.min(rows.len()));
+        for row in rows.iter().take(MAX_PREVIEW_ROWS) {
+            let line = render_row(&sink.ty.1, row, clearance, true);
+            render_mem
+                .reserve(line.len().saturating_add(std::mem::size_of::<String>()))
+                .map_err(VmError::into_message)?;
+            out_lines.push(line);
+        }
+        (out_lines, render_mem)
+    };
+    for line in &lines {
         let _ = writeln!(out, "{}", sanitize_display(line));
     }
     if display_total > MAX_PREVIEW_ROWS {
@@ -66,7 +268,7 @@ pub(super) fn render_sink_preview_bounded(
             display_total - MAX_PREVIEW_ROWS
         );
     }
-    out
+    Ok(out)
 }
 
 pub(super) fn render_human_sink_preview(
@@ -74,13 +276,14 @@ pub(super) fn render_human_sink_preview(
     rows: &[Vec<Value>],
     total_rows: usize,
     diff: Option<&HumanUpsertDiff>,
-) -> String {
+    budget: &VmMemoryBudget,
+) -> Result<String, String> {
     let mut out = String::new();
     let _ = writeln!(out, "== {} ==", sanitize_display(&sink.name));
     let has_secret_membership = sink.ty.1.membership.tags.iter().any(|t| t == "secret");
     if has_secret_membership {
         out.push_str("[WITHHELD]\n");
-        return out;
+        return Ok(out);
     }
     let fields = &sink.ty.1.fields;
 
@@ -148,29 +351,30 @@ pub(super) fn render_human_sink_preview(
         let _ = writeln!(out, "| {} |", dashes.join(" | "));
         let order_secret = sink.ty.1.order.tags.iter().any(|t| t == "secret");
         if order_secret {
-            let mut rendered_lines: Vec<String> = rows
-                .iter()
-                .map(|row| {
-                    let cells: Vec<String> = fields
-                        .iter()
-                        .zip(row.iter())
-                        .map(|(f, v)| format_human_cell(f, &v.1))
-                        .collect();
-                    format!("| {} |", cells.join(" | "))
-                })
-                .collect();
-            rendered_lines.sort();
-            for line in rendered_lines.iter().take(MAX_PREVIEW_ROWS) {
+            let (lines, _render_mem) = select_canonical_preview_lines(rows, budget, |row| {
+                let cells: Vec<String> = fields
+                    .iter()
+                    .zip(row.iter())
+                    .map(|(f, v)| format_human_cell(f, &v.1))
+                    .collect();
+                format!("| {} |", cells.join(" | "))
+            })?;
+            for line in lines {
                 let _ = writeln!(out, "{line}");
             }
         } else {
+            let mut render_mem = budget.reservation();
             for row in rows.iter().take(MAX_PREVIEW_ROWS) {
                 let cells: Vec<String> = fields
                     .iter()
                     .zip(row.iter())
                     .map(|(f, v)| format_human_cell(f, &v.1))
                     .collect();
-                let _ = writeln!(out, "| {} |", cells.join(" | "));
+                let line = format!("| {} |", cells.join(" | "));
+                render_mem
+                    .reserve(line.len().saturating_add(std::mem::size_of::<String>()))
+                    .map_err(VmError::into_message)?;
+                let _ = writeln!(out, "{line}");
             }
         }
         if display_total > MAX_PREVIEW_ROWS {
@@ -181,7 +385,7 @@ pub(super) fn render_human_sink_preview(
             );
         }
     }
-    out
+    Ok(out)
 }
 
 fn format_human_cell(field: &Field, payload: &Payload) -> String {

@@ -8,9 +8,12 @@ use super::{
     },
 };
 use crate::{
-    host::is_forbidden_scalar,
+    host::{is_forbidden_scalar, is_supported_file_path, is_valid_path_segment_fragment},
     ir::{Base, Payload, Value, unhex},
-    oracle::parse::{try_parse_bool, try_parse_decimal, try_parse_float, try_parse_int},
+    oracle::{
+        parse::{try_parse_bool, try_parse_decimal, try_parse_float, try_parse_int},
+        scalar::date as format_date,
+    },
 };
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -277,8 +280,18 @@ pub fn try_substitute_params(
                     f.params.iter().map(|p| p.name.name.as_str()).collect();
                 subst_expr(&mut f.body, &shadowed, bound, &mut used)?;
             }
+            Decl::Source(s) => {
+                if let InputSpec::File { path, .. } = &mut s.input {
+                    subst_file_path(path, bound, &mut used, "E0203")?;
+                }
+            }
             Decl::Pipeline(p) => subst_flow(&mut p.flow, bound, &mut used)?,
-            Decl::Sink(s) => subst_flow(&mut s.flow, bound, &mut used)?,
+            Decl::Sink(s) => {
+                if let DestSpec::File { path, .. } = &mut s.dest {
+                    subst_file_path(path, bound, &mut used, "E0202")?;
+                }
+                subst_flow(&mut s.flow, bound, &mut used)?;
+            }
             Decl::Test(t) => {
                 for fake in &mut t.fakes {
                     match fake {
@@ -299,7 +312,7 @@ pub fn try_substitute_params(
                     }
                 }
             }
-            Decl::Tag(..) | Decl::Source(..) | Decl::Param(..) | Decl::Import(..) => {}
+            Decl::Tag(..) | Decl::Param(..) | Decl::Import(..) => {}
         }
     }
     Ok(())
@@ -429,7 +442,10 @@ fn subst_expr(
                     | ExprKind::Bucket(x, _)
                     | ExprKind::Coarsen(x)
                     | ExprKind::ValidateToken(x)
+                    | ExprKind::ValidatePattern(x, _)
                     | ExprKind::ToDecimal(x)
+                    | ExprKind::ToInt(x)
+                    | ExprKind::ToFloat(x)
                     | ExprKind::TryParse(_, x)
                     | ExprKind::Un(_, x) => stack.push(Step::Visit(x.as_mut())),
                     ExprKind::If(c, a, b) => {
@@ -465,5 +481,96 @@ fn subst_expr(
             }
         }
     }
+    Ok(())
+}
+
+fn subst_file_path(
+    spec: &mut FilePathSpec,
+    bound: &BTreeMap<String, Value>,
+    used: &mut usize,
+    code: &'static str,
+) -> Result<(), Diagnostic> {
+    if !spec.has_params() {
+        return Ok(());
+    }
+    let mut concrete = String::new();
+    for part in &spec.parts {
+        match part {
+            PathPart::Lit(s) => {
+                let next = used.checked_add(s.len()).unwrap_or(usize::MAX);
+                if next > MAX_PROGRAM_IR_BYTES {
+                    return Err(param_budget_err(spec.span));
+                }
+                *used = next;
+                concrete.push_str(s);
+            }
+            PathPart::Param(ident) => {
+                let Some(val) = bound.get(&ident.name) else {
+                    return Err(Diagnostic::new(
+                        "E0101",
+                        Some(ident.span),
+                        format!("missing bound param '{}' in file path", ident.name),
+                    ));
+                };
+                let frag = match &val.1 {
+                    Payload::Text(s) => {
+                        let next = used.checked_add(s.len()).unwrap_or(usize::MAX);
+                        if next > MAX_PROGRAM_IR_BYTES {
+                            return Err(param_budget_err(ident.span));
+                        }
+                        *used = next;
+                        s.clone()
+                    }
+                    Payload::Int(n) => {
+                        let s = n.to_string();
+                        let next = used.checked_add(s.len()).unwrap_or(usize::MAX);
+                        if next > MAX_PROGRAM_IR_BYTES {
+                            return Err(param_budget_err(ident.span));
+                        }
+                        *used = next;
+                        s
+                    }
+                    Payload::Date(d) => {
+                        let s = format_date(*d);
+                        let next = used.checked_add(s.len()).unwrap_or(usize::MAX);
+                        if next > MAX_PROGRAM_IR_BYTES {
+                            return Err(param_budget_err(ident.span));
+                        }
+                        *used = next;
+                        s
+                    }
+                    _ => {
+                        return Err(Diagnostic::new(
+                            "E0102",
+                            Some(ident.span),
+                            format!(
+                                "param '{}' in file path must be non-nullable Text, Int, or Date",
+                                ident.name
+                            ),
+                        ));
+                    }
+                };
+                if !is_valid_path_segment_fragment(&frag) {
+                    return Err(Diagnostic::new(
+                        code,
+                        Some(ident.span),
+                        format!(
+                            "param '{}' value is not a safe single-segment path fragment",
+                            ident.name
+                        ),
+                    ));
+                }
+                concrete.push_str(&frag);
+            }
+        }
+    }
+    if !is_supported_file_path(&concrete) {
+        return Err(Diagnostic::new(
+            code,
+            Some(spec.span),
+            "parameterized file path resolved to an invalid or unsupported relative path",
+        ));
+    }
+    spec.parts = vec![PathPart::Lit(concrete)];
     Ok(())
 }

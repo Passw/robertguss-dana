@@ -1,5 +1,4 @@
 #![forbid(unsafe_code)]
-use super::plan::Rows;
 use crate::ir::{sha256::sha256, *};
 
 #[must_use]
@@ -9,6 +8,11 @@ pub fn untrusted_handle(bytes: &[u8]) -> String {
         hex(&sha256(bytes)),
         bytes.len()
     )
+}
+
+#[must_use]
+pub fn deterministic_untrusted_handle(bytes: &[u8]) -> String {
+    format!("[UNTRUSTED_DET:len={}:hex={}]", bytes.len(), hex(bytes))
 }
 
 #[must_use]
@@ -66,6 +70,17 @@ pub fn observe_cell_bytes(
     clearance: &TagSet,
     hash_untrusted: bool,
 ) -> ObservedCell {
+    observe_cell_bytes_with(field, bytes, clearance, hash_untrusted, &untrusted_handle)
+}
+
+#[must_use]
+pub fn observe_cell_bytes_with(
+    field: &Field,
+    bytes: Option<&[u8]>,
+    clearance: &TagSet,
+    hash_untrusted: bool,
+    handle: &dyn Fn(&[u8]) -> String,
+) -> ObservedCell {
     if !field.label.within(clearance) {
         return ObservedCell::Redacted(redacted_tags(&field.label.tags));
     }
@@ -74,7 +89,7 @@ pub fn observe_cell_bytes(
         && matches!(field.ty.base, Base::Text | Base::Bytes)
         && let Some(raw) = bytes
     {
-        return ObservedCell::UntrustedHandle(untrusted_handle(raw));
+        return ObservedCell::UntrustedHandle(handle(raw));
     }
     ObservedCell::Visible
 }
@@ -86,19 +101,68 @@ pub fn observe_cell(
     clearance: &TagSet,
     hash_untrusted: bool,
 ) -> ObservedCell {
+    observe_cell_with(field, payload, clearance, hash_untrusted, &untrusted_handle)
+}
+
+#[must_use]
+pub fn observe_cell_with(
+    field: &Field,
+    payload: &Payload,
+    clearance: &TagSet,
+    hash_untrusted: bool,
+    handle: &dyn Fn(&[u8]) -> String,
+) -> ObservedCell {
     let raw = match payload {
         Payload::Text(s) => Some(s.as_bytes()),
         Payload::Bytes(b) => Some(b.as_slice()),
         _ => None,
     };
-    observe_cell_bytes(field, raw, clearance, hash_untrusted)
+    observe_cell_bytes_with(field, raw, clearance, hash_untrusted, handle)
 }
 
 pub fn render_bag(
     t: &TableTy,
-    rows: &Rows,
+    rows: &[Vec<Value>],
     clearance: &TagSet,
     agent: bool,
+) -> Option<Vec<String>> {
+    render_bag_with(t, rows, clearance, agent, &untrusted_handle)
+}
+
+#[must_use]
+pub fn render_row_with(
+    t: &TableTy,
+    row: &[Value],
+    clearance: &TagSet,
+    agent: bool,
+    handle: &dyn Fn(&[u8]) -> String,
+) -> String {
+    list(
+        t.fields
+            .iter()
+            .zip(row)
+            .map(
+                |(f, v)| match observe_cell_with(f, &v.1, clearance, agent, handle) {
+                    ObservedCell::Redacted(tag) => quote(&tag),
+                    ObservedCell::UntrustedHandle(h) => quote(&h),
+                    ObservedCell::Visible => v.render(),
+                },
+            )
+            .collect::<Vec<_>>(),
+    )
+}
+
+#[must_use]
+pub fn render_row(t: &TableTy, row: &[Value], clearance: &TagSet, agent: bool) -> String {
+    render_row_with(t, row, clearance, agent, &untrusted_handle)
+}
+
+pub fn render_bag_with(
+    t: &TableTy,
+    rows: &[Vec<Value>],
+    clearance: &TagSet,
+    agent: bool,
+    handle: &dyn Fn(&[u8]) -> String,
 ) -> Option<Vec<String>> {
     let policy = if agent {
         StructurePolicy::EnforceUntrusted
@@ -111,19 +175,7 @@ pub fn render_bag(
     }
     let mut visible = rows
         .iter()
-        .map(|row| {
-            list(
-                t.fields
-                    .iter()
-                    .zip(row)
-                    .map(|(f, v)| match observe_cell(f, &v.1, clearance, agent) {
-                        ObservedCell::Redacted(tag) => quote(&tag),
-                        ObservedCell::UntrustedHandle(handle) => quote(&handle),
-                        ObservedCell::Visible => v.render(),
-                    })
-                    .collect::<Vec<_>>(),
-            )
-        })
+        .map(|row| render_row_with(t, row, clearance, agent, handle))
         .collect::<Vec<_>>();
     if visibility == TableVisibility::CanonicalSort {
         visible.sort()
@@ -131,11 +183,26 @@ pub fn render_bag(
     Some(visible)
 }
 
-pub fn render(t: &TableTy, rows: &Rows, clearance: &TagSet, agent: bool) -> Option<Vec<String>> {
+pub fn render(
+    t: &TableTy,
+    rows: &[Vec<Value>],
+    clearance: &TagSet,
+    agent: bool,
+) -> Option<Vec<String>> {
+    render_with(t, rows, clearance, agent, &untrusted_handle)
+}
+
+pub fn render_with(
+    t: &TableTy,
+    rows: &[Vec<Value>],
+    clearance: &TagSet,
+    agent: bool,
+    handle: &dyn Fn(&[u8]) -> String,
+) -> Option<Vec<String>> {
     if !t.outcome.within(clearance) {
         return None;
     }
-    render_bag(t, rows, clearance, agent)
+    render_bag_with(t, rows, clearance, agent, handle)
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -145,7 +212,47 @@ pub enum Transcript {
     Success(Vec<(usize, Vec<String>)>, Vec<bool>),
 }
 
+impl Transcript {
+    #[must_use]
+    pub fn render(&self) -> String {
+        match self {
+            Self::Withheld => "(withheld)\n".to_owned(),
+            Self::Failure(code) => format!("{}\n", list(vec!["failure".into(), code.render()])),
+            Self::Success(outputs, tests) => {
+                let outs = list(
+                    outputs
+                        .iter()
+                        .map(|(idx, rows)| {
+                            list(vec![
+                                idx.to_string(),
+                                list(rows.iter().map(|r| quote(r)).collect()),
+                            ])
+                        })
+                        .collect(),
+                );
+                let ts = list(
+                    tests
+                        .iter()
+                        .map(|b| if *b { "true" } else { "false" }.to_owned())
+                        .collect(),
+                );
+                format!("{}\n", list(vec!["success".into(), outs, ts]))
+            }
+        }
+    }
+}
+
 pub fn observe(p: &Program, result: &Result, clearance: &TagSet, agent: bool) -> Transcript {
+    observe_with_handle(p, result, clearance, agent, &untrusted_handle)
+}
+
+pub fn observe_with_handle(
+    p: &Program,
+    result: &Result,
+    clearance: &TagSet,
+    agent: bool,
+    handle: &dyn Fn(&[u8]) -> String,
+) -> Transcript {
     if !integrity::job_outcome(p).within(clearance) {
         return Transcript::Withheld;
     }
@@ -158,7 +265,7 @@ pub fn observe(p: &Program, result: &Result, clearance: &TagSet, agent: bool) ->
                 let Some(s) = p.sinks.get(*i) else {
                     return Transcript::Withheld;
                 };
-                if let Some(values) = render(&s.ty.1, rows, clearance, agent) {
+                if let Some(values) = render_with(&s.ty.1, rows, clearance, agent, handle) {
                     outputs.push((*i, values));
                 }
             }
@@ -174,8 +281,19 @@ pub fn observe_released(
     clearance: &TagSet,
     agent: bool,
 ) -> Transcript {
+    observe_released_with_handle(p, ctx, result, clearance, agent, &untrusted_handle)
+}
+
+pub fn observe_released_with_handle(
+    p: &Program,
+    ctx: &Context,
+    result: &Result,
+    clearance: &TagSet,
+    agent: bool,
+    handle: &dyn Fn(&[u8]) -> String,
+) -> Transcript {
     if integrity::job_outcome(p).within(clearance) {
-        return observe(p, result, clearance, agent);
+        return observe_with_handle(p, result, clearance, agent, handle);
     }
     if !ctx.export_enabled
         || !p
@@ -194,7 +312,7 @@ pub fn observe_released(
                     return Transcript::Withheld;
                 };
                 if integrity::sink_residual_outcome(p, Some(ctx), s.plan).within(clearance)
-                    && let Some(values) = render_bag(&s.ty.1, rows, clearance, agent)
+                    && let Some(values) = render_bag_with(&s.ty.1, rows, clearance, agent, handle)
                 {
                     outputs.push((*i, values));
                 }

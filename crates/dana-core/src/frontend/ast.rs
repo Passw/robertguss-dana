@@ -81,6 +81,38 @@ pub struct SourceDecl {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PathPart {
+    Lit(String),
+    Param(Ident),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FilePathSpec {
+    pub parts: Vec<PathPart>,
+    pub span: Span,
+}
+
+impl FilePathSpec {
+    pub fn literal(path: String, span: Span) -> Self {
+        Self {
+            parts: vec![PathPart::Lit(path)],
+            span,
+        }
+    }
+
+    pub fn concrete(&self) -> Option<&str> {
+        match self.parts.as_slice() {
+            [PathPart::Lit(s)] => Some(s.as_str()),
+            _ => None,
+        }
+    }
+
+    pub fn has_params(&self) -> bool {
+        self.parts.iter().any(|p| matches!(p, PathPart::Param(_)))
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum InputSpec {
     Db {
         conn: Ident,
@@ -88,7 +120,7 @@ pub enum InputSpec {
         span: Span,
     },
     File {
-        path: String,
+        path: FilePathSpec,
         extra_columns: Option<ExtraColumns>,
         span: Span,
     },
@@ -139,7 +171,7 @@ pub enum DestSpec {
         span: Span,
     },
     File {
-        path: String,
+        path: FilePathSpec,
         private: Option<bool>,
         sanitize: Option<bool>,
         allows: Option<Vec<Ident>>,
@@ -304,7 +336,10 @@ impl Drop for Expr {
                 | ExprKind::Bucket(mut x, _)
                 | ExprKind::Coarsen(mut x)
                 | ExprKind::ValidateToken(mut x)
+                | ExprKind::ValidatePattern(mut x, _)
                 | ExprKind::ToDecimal(mut x)
+                | ExprKind::ToInt(mut x)
+                | ExprKind::ToFloat(mut x)
                 | ExprKind::TryParse(_, mut x)
                 | ExprKind::Un(_, mut x) => stack.push(take(&mut x)),
                 ExprKind::If(mut c, mut a, mut b) => {
@@ -355,7 +390,10 @@ pub enum ExprKind {
     Bucket(Box<Expr>, RawNum),
     Coarsen(Box<Expr>),
     ValidateToken(Box<Expr>),
+    ValidatePattern(Box<Expr>, String),
     ToDecimal(Box<Expr>),
+    ToInt(Box<Expr>),
+    ToFloat(Box<Expr>),
     TryParse(Base, Box<Expr>),
     Method(Box<Expr>, MethodKind),
     Un(UnOp, Box<Expr>),
